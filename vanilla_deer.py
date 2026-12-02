@@ -12,33 +12,7 @@ import argparse
 import os
 from transformers.cache_utils import DynamicCache
 from copy import deepcopy
-
-def append_jsonl(data, file_path):
-    """
-    Append results from list to a .jsonl file.
-
-    Parameters:
-        data (list): List containing Python dictionaries to append.
-        file_path (str): Target .jsonl file path.
-    """
-    with open(file_path, 'a', encoding='utf-8') as f:
-        for item in data:
-            json_line = json.dumps(item, ensure_ascii=False)
-            f.write(json_line + '\n')
-
-def write_jsonl(data, file_path):
-    """
-    Write results from list to a .jsonl file.
-
-    Parameters:
-        data (list): List containing Python dictionaries to write.
-        file_path (str): Output .jsonl file path.
-    """
-    with open(file_path, 'w', encoding='utf-8') as f:
-        for item in data:
-            # Convert each dictionary to JSON string and write to file
-            json_line = json.dumps(item, ensure_ascii=False)
-            f.write(json_line + '\n')
+from utils.run_store import Checkpoint, generation_metadata, open_run
 
 def read_jsonl(file_path):
     """
@@ -132,7 +106,7 @@ answer_len = args.max_len - think_len
 model_name = args.model_name_or_path
 model = AutoModelForCausalLM.from_pretrained(
     model_name,
-    torch_dtype="bfloat16",
+    dtype="bfloat16",
     device_map="auto"
 )
 tokenizer = AutoTokenizer.from_pretrained(model_name)
@@ -140,11 +114,13 @@ tokenizer = AutoTokenizer.from_pretrained(model_name)
 # data
 sys_prompts = ['Please reason step by step, and put your final answer within \\boxed{}.']
 questions_json = read_jsonl('./data/' + args.dataset + '/test.jsonl')
-
-os.makedirs(f'{args.output_path}/{model_name}/{args.dataset}', exist_ok=True)
-output_list = []
+run_meta = generation_metadata(args, "vanilla_deer.py")
+_run_dir, output_file, done_indexes = open_run(args.output_path, run_meta)
+checkpoint = Checkpoint(output_file, run_meta["checkpoint_every"], done_indexes)
 
 for i in tqdm(range(0, len(questions_json))):
+    if i in checkpoint.done:
+        continue
     output_dict = {}
     sys_prompt = sys_prompts[0]
     
@@ -259,5 +235,8 @@ for i in tqdm(range(0, len(questions_json))):
     output_dict['question'] = questions_json[i]['problem']
     output_dict['generated_responses'] = [response]
     output_dict['gold_answer'] = questions_json[i]['answer']
+    output_dict['index'] = i
+    checkpoint.add(output_dict)
 
-    append_jsonl([output_dict], args.output_path  + model_name + '/' + args.dataset + '/greedy_p' + str(args.threshold) + '_len' + str(args.max_len) + '.jsonl')
+checkpoint.flush()
+print(f"Results saved to: {output_file}")

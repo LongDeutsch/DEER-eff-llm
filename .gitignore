@@ -1,0 +1,7 @@
+﻿.venv/
+.venv-vllm/
+DeepSeek-R1-Distill-Qwen-1.5B/
+outputs/
+paper/
+__pycache__/
+*.pyc

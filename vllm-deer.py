@@ -16,6 +16,7 @@ from collections import Counter
 from transformers import AutoTokenizer
 from tqdm import tqdm
 from vllm import LLM, SamplingParams
+from utils.run_store import Checkpoint, generation_metadata, open_run
 import pdb
 
 import math
@@ -48,20 +49,6 @@ def set_seeds(seed=42):
 
 
 
-
-def append_jsonl(data, file_path):
-    """Append results in the list to a .jsonl file."""
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-    with open(file_path, 'a', encoding='utf-8') as f:
-        for item in data:
-            f.write(json.dumps(item, ensure_ascii=False) + '\n')
-
-def write_jsonl(data, file_path):
-    """Write results in the list to a .jsonl file."""
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-    with open(file_path, 'w', encoding='utf-8') as f:
-        for item in data:
-            f.write(json.dumps(item, ensure_ascii=False) + '\n')
 
 def read_jsonl(file_path):
     """Read .jsonl file and return a list of dictionaries."""
@@ -202,7 +189,10 @@ def main():
             dtype=args.dtype,
             max_model_len=args.max_len + 8000,
             gpu_memory_utilization=args.gpu_memory_utilization,
-            trust_remote_code=True, 
+            trust_remote_code=True,
+            # CUDA graph replay aborts Triton on this Windows GPU once a
+            # sequence grows past a few thousand tokens.
+            enforce_eager=True,
         )
         print("vLLM LLM engine initialized successfully.")
 
@@ -234,10 +224,9 @@ def main():
         print(f"Failed to load dataset: {e}")
         sys.exit(1)
 
-    model_dir_name = os.path.basename(os.path.normpath(args.model_name_or_path))
-    output_dir = f'{args.output_path}/{model_dir_name}/{args.dataset}'
-    os.makedirs(output_dir, exist_ok=True)
-    output_file = f'{output_dir}/greedy_p{str(args.threshold)}_ratio{str(args.think_ratio)}_len{str(args.max_len)}_temperature{str(args.temperature)}_run_time{args.run_time}_no_thinking{args.no_thinking}_rep{args.rep}_points{args.points}_policy{args.policy}.jsonl'
+    run_meta = generation_metadata(args, "vllm-deer.py")
+    _run_dir, output_file, done_indexes = open_run(args.output_path, run_meta)
+    checkpoint = Checkpoint(output_file, run_meta["checkpoint_every"], done_indexes)
 
     print(f"\nStarting processing, total questions: {len(questions_json)}")
     start_time = time.time()
@@ -275,7 +264,9 @@ def main():
     think_limit_tokens = int(args.max_len * args.think_ratio)
 
     for i, question_data in enumerate(questions_json):
-        
+        if i in checkpoint.done:
+            continue
+
         messages = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": question_data['problem']}
@@ -321,7 +312,18 @@ def main():
         }
 
     active_questions_indices = list(questions_state.keys()) # List of currently processing question indices
-    pbar = tqdm(total=len(questions_json), desc="Processing questions")
+    already_done = sum(i in checkpoint.done for i in range(len(questions_json)))
+    pbar = tqdm(total=len(questions_json), initial=already_done, desc="Processing questions")
+
+    def mark_done(q_idx):
+        state = questions_state[q_idx]
+        record = state.get('output_dict')
+        if record:
+            record['index'] = state['question_index']
+            checkpoint.add(record)
+        if q_idx in active_questions_indices:
+            active_questions_indices.remove(q_idx)
+            pbar.update(1)
 
     print("\nRunning a simple test generation...")
     try:
@@ -372,9 +374,7 @@ def main():
                      state['error_message'] = f"Exceeded model context window limit ({args.model_context_len}). Current sequence length: {current_full_sequence_len}"
                      state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [state['generated_thinking_history'] + state['generated_answer_history'] + "\n" + state['error_message']], 'gold_answer': state['question_data']['answer']}
                      print(f"\nQuestion {q_idx}: {state['error_message']}")
-                     if q_idx in active_questions_indices:
-                        active_questions_indices.remove(q_idx)
-                        pbar.update(1)
+                     mark_done(q_idx)
                      continue 
 
                 # Initial state        
@@ -421,9 +421,7 @@ def main():
                          state['error_message'] = f"Probability check generation prompt exceeds context window ({args.model_context_len}). Estimated length: {required_space_for_prob_check}"
                          state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [state['generated_thinking_history'] + state['generated_answer_history'] + "\n" + state['error_message']], 'gold_answer': state['question_data']['answer']}
                          print(f"\nQuestion {q_idx}: {state['error_message']}")
-                         if q_idx in active_questions_indices:
-                            active_questions_indices.remove(q_idx)
-                            pbar.update(1)
+                         mark_done(q_idx)
                          continue
 
 
@@ -464,9 +462,7 @@ def main():
                         state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [state['generated_thinking_history'] + "\nSkipped answer generation due to length limit."], 'gold_answer': state['question_data']['answer'], 'too_long': state['too_long'], 'thinking_steps': state['thinking_steps']}
                         print(f"\nQuestion {q_idx}: Skipped answer generation due to length limit.")
                         
-                        if q_idx in active_questions_indices:
-                            active_questions_indices.remove(q_idx)
-                            pbar.update(1)
+                        mark_done(q_idx)
                         continue
                     else:
                          prompt_for_batch = final_answer_prompt
@@ -502,9 +498,7 @@ def main():
                      state['error_message'] = f"Internal error: No prompt generated for state {state['state']}."
                      state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [state['generated_thinking_history'] + state['generated_answer_history'] + "\n" + state['error_message']], 'gold_answer': state['question_data']['answer']}
                      print(f"\nQuestion {q_idx}: {state['error_message']}")
-                     if q_idx in active_questions_indices:
-                        active_questions_indices.remove(q_idx)
-                        pbar.update(1)
+                     mark_done(q_idx)
                      continue 
                 
                 batch_prompts.append(prompt_for_batch)
@@ -517,9 +511,7 @@ def main():
                 state['error_message'] = f"Error preparing batch request for state '{state['state']}': {e}"
                 state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [state['generated_thinking_history'] + state['generated_answer_history'] + "\n" + state['error_message']], 'gold_answer': state['question_data']['answer']}
                 print(f"\nQuestion {q_idx}: {state['error_message']}")
-                if q_idx in active_questions_indices:
-                    active_questions_indices.remove(q_idx)
-                    pbar.update(1)
+                mark_done(q_idx)
 
         if not batch_prompts:
             # May occur when all remaining active questions have switched to finished/error state or were skipped.
@@ -540,9 +532,7 @@ def main():
                         state['error_message'] = "Processing aborted: Unable to generate request in batch loop."
                         state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [state['generated_thinking_history'] + state['generated_answer_history'] + "\n" + state['error_message']], 'gold_answer': state['question_data']['answer']}
                         print(f"\nQuestion {q_idx}: Marked as error due to processing abort.")
-                        if q_idx in active_questions_indices: # Should be, but double-checking
-                            active_questions_indices.remove(q_idx)
-                            pbar.update(1)
+                        mark_done(q_idx)
                  break
 
         batch_outputs = llm_engine.generate(batch_prompts, batch_sampling_params, use_tqdm=False)
@@ -659,18 +649,14 @@ def main():
                         state['state'] = 'finished'
                         final_response_text = state['generated_thinking_history'] + state['generated_answer_history']
                         state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [final_response_text], 'gold_answer': state['question_data']['answer'], 'too_long': state['too_long'], 'thinking_steps': state['thinking_steps'], 'rep_end': state['rep_end'], 'high_prob': state['high_prob'],'regular_end': state['regular_end']}
-                        if q_idx in active_questions_indices:
-                            active_questions_indices.remove(q_idx)
-                            pbar.update(1)
+                        mark_done(q_idx)
 
                 elif step_type == 'answer_exit':
                     state['current_full_sequence'] = state['formatted_prompt'] + state['generated_thinking_history'] + generated_text
                     state['state'] = 'finished'
                     final_response_text = state['generated_thinking_history'] + generated_text
                     state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [final_response_text], 'gold_answer': state['question_data']['answer'], 'too_long': state['too_long'], 'thinking_steps': state['thinking_steps'], 'rep_end': state['rep_end'], 'high_prob': state['high_prob'],'regular_end': state['regular_end']}
-                    if q_idx in active_questions_indices:
-                        active_questions_indices.remove(q_idx)
-                        pbar.update(1)
+                    mark_done(q_idx)
 
             except Exception as e:
                 print(f"\nError processing batch results for question {q_idx} step '{step_type}': {e}")
@@ -678,28 +664,15 @@ def main():
                 state['error_message'] = f"Error processing batch results for step '{step_type}': {e}"
                 state['output_dict'] = {'question': state['question_data']['problem'], 'generated_responses': [state['generated_thinking_history'] + state['generated_answer_history'] + "\nError: " + state['error_message']], 'gold_answer': state['question_data']['answer']}
 
-                if q_idx in active_questions_indices:
-                    active_questions_indices.remove(q_idx)
-                    pbar.update(1)
+                mark_done(q_idx)
 
     
     pbar.close()
-    final_results = [state['output_dict'] for state in questions_state.values() if state['state'] in ['finished', 'error']]
-    
-    # Create a mapping from problem text to original index for sorting
-    problem_to_index = {item['problem']: i for i, item in enumerate(questions_json)}
-    # Use get method to handle cases where problem text might not be found (though it shouldn't happen)
-    final_results.sort(key=lambda x: problem_to_index.get(x['question'], len(questions_json)))
-
-    print("\nAll questions processed, saving results...")
-    try:
-        write_jsonl(final_results, output_file)
-    except Exception as e:
-        print(f"Error saving results to {output_file}: {e}")
+    checkpoint.flush()
 
     end_time = time.time()
     elapsed_time = end_time - start_time
-    print(f"Evaluation completed! Attempted to process {len(questions_json)} questions in total, successfully recorded {len(final_results)} results, took {elapsed_time:.2f} seconds")
+    print(f"Evaluation completed! Attempted to process {len(questions_json)} questions in total, successfully recorded {len(checkpoint.done)} results, took {elapsed_time:.2f} seconds")
     print(f"Results saved to: {output_file}")
 
 if __name__ == "__main__":

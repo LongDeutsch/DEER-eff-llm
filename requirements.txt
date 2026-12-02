@@ -1,16 +1,14 @@
-# common
-vllm<=0.6.1
+# Extra packages for .venv-vllm. vLLM and torch come from the Windows wheel
+# in setup_guide.md. Do not install vllm or torch from this file.
 tqdm
-datasets
-torch
-transformers
-python_dateutil
-flash_attn
-
-# math_eval
-sympy==1.12
-antlr4-python3-runtime==4.11.1 # ! The version needs to be compatible with sympy.
+accelerate
+datasets>=3.2,<4
+transformers==4.57.6
+python-dateutil
+nltk
+numpy
+regex
+sympy==1.14.0
+antlr4-python3-runtime==4.7.2
 word2number
-Pebble
-timeout-decorator
 latex2sympy2==1.9.1
