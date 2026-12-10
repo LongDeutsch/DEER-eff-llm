@@ -1,7 +1,9 @@
 ﻿.venv/
 .venv-vllm/
 DeepSeek-R1-Distill-Qwen-1.5B/
+Qwen3-*/
 outputs/
+eda/check_token_gen/out/
 paper/
 __pycache__/
 *.pyc

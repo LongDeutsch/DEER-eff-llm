@@ -1,0 +1,41 @@
+{
+  "seed": 42,
+  "train_ratio": 0.2,
+  "datasets": {
+    "aime": {
+      "source": 30,
+      "train": 6,
+      "test": 24
+    },
+    "aime25": {
+      "source": 30,
+      "train": 6,
+      "test": 24
+    },
+    "amc": {
+      "source": 40,
+      "train": 8,
+      "test": 32
+    },
+    "gpqa": {
+      "source": 198,
+      "train": 40,
+      "test": 158
+    },
+    "gsm8k": {
+      "source": 1319,
+      "train": 264,
+      "test": 1055
+    },
+    "math": {
+      "source": 500,
+      "train": 100,
+      "test": 400
+    },
+    "olympiadbench": {
+      "source": 675,
+      "train": 135,
+      "test": 540
+    }
+  }
+}

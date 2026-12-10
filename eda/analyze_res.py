@@ -168,10 +168,9 @@ def merge_judge(graded, judge_rows, confident_wrong_ids):
         bucket["acc"] = round(bucket["correct"] / bucket["judged"] * 100, 1) if bucket["judged"] else 0.0
         block["by_flag"][name] = bucket
     kept = []
-    for line in confident_wrong_ids:
-        index = next(row["index"] for row in graded if row["line"] == line)
+    for index in confident_wrong_ids:
         if by_index.get(index, {}).get("verdict") != "yes":
-            kept.append(line)
+            kept.append(index)
     total = len(graded)
     return {
         "llm_judge": block,
@@ -222,13 +221,13 @@ def demo():
         {"index": 20, "flag": "high_prob", "verdict": "yes"},
         {"index": 21, "flag": "high_prob", "verdict": "unparsed"},
     ]
-    merged = merge_judge(graded, judge_rows, [1, 2, 3])
+    merged = merge_judge(graded, judge_rows, [20, 21, 22])
     assert merged["accuracy_with_judge"]["correct"] == 2
     assert merged["llm_judge"]["judged"] == 2
     assert merged["llm_judge"]["correct"] == 1
     assert merged["llm_judge"]["unparsed"] == 1
     assert merged["llm_judge"]["pending"] == 1
-    assert merged["confident_but_wrong_after_judge"] == [2, 3]
+    assert merged["confident_but_wrong_after_judge"] == [21, 22]
 
 
 def parse_args():
@@ -296,14 +295,15 @@ def main():
             if ok:
                 stats["af_triggered"]["correct"] += 1
 
+        question_index = item.get("index", idx)
         if item.get("too_long", 0) == 1:
-            too_long_ids.append(idx)
+            too_long_ids.append(question_index)
         if item.get("high_prob", 0) == 1 and not ok:
-            confident_wrong_ids.append(idx)
+            confident_wrong_ids.append(question_index)
 
         graded.append({
             "line": idx,
-            "index": item.get("index", idx),
+            "index": question_index,
             "has_boxed": extract_last_boxed(resp) is not None,
             "ok": ok,
         })
