@@ -1,0 +1,736 @@
+"""Hybrid Wait+512 chunked generation with independent M1–M4 stagnation detectors."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from transformers import AutoTokenizer
+from tqdm import tqdm
+from vllm import LLM, SamplingParams
+
+from utils.exit_guards import (
+    close_unbalanced_boxed_tail,
+    compute_af_budget,
+    compute_answer_budget,
+    has_complete_boxed,
+)
+from proposed_method.calibration import decide_corridor_exit
+from proposed_method.detectors import (
+    combine_weights,
+    compute_bottom_penalized_confidence,
+    compute_drift_weight,
+    compute_novelty_weight,
+    compute_oscillation_weight,
+    compute_verbatim_loop_weight,
+    normalize_trial_answer,
+)
+from proposed_method.run_io import (
+    ACTIVE_DETECTORS,
+    Checkpoint,
+    MODES,
+    SYSTEM_PROMPT,
+    apply_conformal_file,
+    build_metadata,
+    load_questions,
+    needs_logprobs,
+    needs_probe,
+    open_run,
+    uses_crc,
+)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Standalone stagnation-controlled generation.")
+    p.add_argument("--mode", type=str, required=True, choices=[m for m in MODES if m not in ("m0", "m0_af")])
+    p.add_argument("--model_name_or_path", type=str, default="./Qwen3-1.7B")
+    p.add_argument("--dataset_dir", type=str, default="./data")
+    p.add_argument("--dataset", type=str, default="gsm8k")
+    p.add_argument("--split", type=str, default="test")
+    p.add_argument("--num_samples", type=int, default=0)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--dtype", type=str, default="bfloat16")
+    p.add_argument("--max-model-len", type=int, default=None, dest="model_context_len")
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    p.add_argument("--trust-remote-code", action="store_true")
+    p.add_argument("--enable_prefix_caching", type=int, default=1)
+    p.add_argument("--max_generated_tokens", "--max-len", type=int, default=16000, dest="max_len")
+    p.add_argument("--think_ratio", type=float, default=0.9)
+    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--top_p", type=float, default=1.0)
+    p.add_argument("--batch_size", type=int, default=32)
+    p.add_argument("--output_path", type=str, default="./proposed_method/outputs")
+    p.add_argument("--af", type=int, default=1)
+    p.add_argument("--af_reserve_tokens", type=int, default=64)
+    p.add_argument("--af_max_tokens", type=int, default=32)
+    p.add_argument("--max_judge_steps", type=int, default=10)
+    p.add_argument("--block_tokens", type=int, default=512)
+    p.add_argument("--prob_check_max_tokens", type=int, default=20)
+    p.add_argument("--continue_str", type=str, default="Wait")
+    p.add_argument("--ngram_n", type=int, default=15)
+    p.add_argument("--ngram_overlap_thr", type=float, default=0.60)
+    p.add_argument("--loop_cycles_stop", type=int, default=2)
+    p.add_argument(
+        "--m1_action",
+        type=str,
+        default="direct_af",
+        choices=["direct_af", "nudge_then_af"],
+    )
+    p.add_argument(
+        "--m1_nudge_str",
+        type=str,
+        default="\nStop circular thinking. Think differently.\n",
+    )
+    p.add_argument("--oscillation_hits_stop", type=int, default=2)
+    p.add_argument("--conformal_config", type=str, default="")
+    p.add_argument("--lambda_plus", type=float, default=None)
+    p.add_argument("--lambda_low", type=float, default=None)
+    p.add_argument("--w_ref", type=float, default=None)
+    p.add_argument("--beta", type=float, default=None)
+    p.add_argument("--record_traces", type=int, default=0)
+    return p.parse_args()
+
+
+def ntok(tokenizer, text):
+    if not text:
+        return 0
+    return len(tokenizer.encode(text, add_special_tokens=False))
+
+
+def empty_flags():
+    return {
+        "too_long": 0,
+        "rep_end": 0,
+        "high_prob": 0,
+        "low_fold": 0,
+        "regular_end": 0,
+        "af_triggered": 0,
+        "verbatim_loop_exit": 0,
+        "novelty_exit": 0,
+        "oscillation_exit": 0,
+        "stagnation_fold": 0,
+    }
+
+
+def apply_exit_flag(state, reason):
+    mapping = {
+        "verbatim_loop_exit": "verbatim_loop_exit",
+        "novelty_exit": "novelty_exit",
+        "oscillation_exit": "oscillation_exit",
+        "high_prob": "high_prob",
+        "stagnation_fold": "stagnation_fold",
+        "low_fold": "stagnation_fold",
+        "too_long": "too_long",
+        "regular_end": "regular_end",
+    }
+    key = mapping.get(reason)
+    if key:
+        state[key] = 1
+        if key == "stagnation_fold":
+            state["low_fold"] = 1
+
+
+def build_output_dict(state, response_text, record_traces):
+    out = {
+        "question": state["question_data"]["problem"],
+        "generated_responses": [response_text],
+        "gold_answer": state["question_data"].get("answer"),
+        "split": state.get("split"),
+        "mode": state.get("mode"),
+        "thinking_steps": state["thinking_steps"],
+        "probe_tokens": state["probe_tokens"],
+        "thinking_tokens": state["thinking_tokens"],
+        "answer_tokens": state["answer_tokens"],
+        "total_tokens": state["thinking_tokens"] + state["answer_tokens"] + state["probe_tokens"],
+        "W_k": state["W_k"],
+        "W_k_components": dict(state["W_k_components"]),
+        "consecutive_loop_cycles": state["consecutive_loop_cycles"],
+        "m1_nudges": state["m1_nudges"],
+        "oscillation_hits": state["oscillation_hits"],
+        "trial_answers": list(state["trial_answers"]),
+        "index": state["question_index"],
+    }
+    out.update({k: state[k] for k in empty_flags()})
+    if record_traces:
+        out["step_trace"] = list(state["step_trace"])
+    return out
+
+
+def maybe_stop_after_chunk(args, state, active, w_chunk):
+    if "m1" in active and state["consecutive_loop_cycles"] >= args.loop_cycles_stop:
+        return "verbatim_loop_exit"
+    if uses_crc(args.mode) or "m3" in active:
+        return None
+    if state["W_k"] < args.w_ref:
+        return None
+    if w_chunk.get("m1", 0) >= 1.0:
+        return "verbatim_loop_exit"
+    if w_chunk.get("m2", 0) >= 1.0:
+        return "novelty_exit"
+    return "stagnation_fold"
+
+
+def maybe_stop_after_probe(args, state, active, w_chunk):
+    if "m1" in active and state["consecutive_loop_cycles"] >= args.loop_cycles_stop:
+        return "verbatim_loop_exit"
+    if "m3" in active and state["oscillation_hits"] >= args.oscillation_hits_stop:
+        return "oscillation_exit"
+    if uses_crc(args.mode):
+        step_k = state["thinking_steps"] if state["thinking_steps"] > 0 else 1
+        decision = decide_corridor_exit(
+            step_k,
+            state["W_k"],
+            state["pred_prob"],
+            state["prev_prob"],
+            args.lambda_plus,
+            args.lambda_low,
+            args.w_ref,
+            args.beta,
+        )
+        if decision != "continue":
+            return decision
+    elif state["W_k"] >= args.w_ref and state["thinking_steps"] >= 1:
+        if w_chunk.get("m2", 0) >= 1.0:
+            return "novelty_exit"
+        if w_chunk.get("m3", 0) > 0:
+            return "oscillation_exit"
+        return "stagnation_fold"
+    return None
+
+
+def main():
+    args = parse_args()
+    if args.model_context_len is None:
+        args.model_context_len = args.max_len + 8000
+    apply_conformal_file(args)
+    if args.record_traces == 1 and str(args.split).lower() == "test":
+        print("Warning: recording traces on test is allowed for debugging but must not be used for calibration.")
+
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    questions, dataset_path = load_questions(args.dataset_dir, args.dataset, args.split)
+    if not questions:
+        raise SystemExit(f"No questions in {dataset_path}")
+    args.dataset_path = dataset_path
+    if args.num_samples > 0 and args.num_samples < len(questions):
+        questions = random.Random(args.seed).sample(questions, args.num_samples)
+
+    meta = build_metadata(args, "run_method.py")
+    _run_dir, output_file, done = open_run(args.output_path, meta)
+    checkpoint = Checkpoint(output_file, args.batch_size, done)
+
+    llm = LLM(
+        model=args.model_name_or_path,
+        dtype=args.dtype,
+        max_model_len=args.model_context_len,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        trust_remote_code=True,
+        enable_prefix_caching=bool(args.enable_prefix_caching),
+        enforce_eager=True,
+    )
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path, trust_remote_code=True)
+    if tokenizer.pad_token is None and tokenizer.eos_token is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    active = ACTIVE_DETECTORS[args.mode]
+    continue_str = args.continue_str
+    continue_strs = list(
+        dict.fromkeys([continue_str, continue_str.lower(), continue_str.capitalize()])
+    )
+    last_token_strs = ["</think>"]
+    answer_prompt_str = "\n**Final Answer**\n\\boxed"
+    af_suffix = "\n\n**Final Answer:**\n\\boxed{"
+    if "gpqa" in args.dataset:
+        answer_prompt_str = "\n**Final Answer**\nI believe the final answer, rather than the option, is \\boxed"
+        af_suffix = "\n\n**Final Answer:**\nI believe the final answer, rather than the option, is \\boxed{"
+    af_suffix_tokens = ntok(tokenizer, af_suffix)
+    effective_af_reserve = args.af_reserve_tokens if args.af == 1 else 0
+
+    last_token_ids = set()
+    for s in last_token_strs:
+        ids = tokenizer.encode(s, add_special_tokens=False)
+        last_token_ids.update(ids)
+
+    generation_stop_wait = continue_strs + last_token_strs + [tokenizer.eos_token]
+    generation_stop_block = last_token_strs + [tokenizer.eos_token]
+    pred_prob_stop_tokens = [" }", "}\n", "}\n\n", "}.", "}.\n", "}\\", "}}", ")}", ")}.", ")}\n"]
+    answer_stop_tokens = [tokenizer.eos_token]
+    af_stop_tokens = ["\n", tokenizer.eos_token]
+    think_limit_tokens = int(args.max_len * args.think_ratio)
+
+    questions_state = {}
+    for i, question_data in enumerate(questions):
+        if i in checkpoint.done:
+            continue
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": question_data["problem"]},
+        ]
+        formatted_prompt = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        state = {
+            "question_data": question_data,
+            "state": "needs_thought_chunk",
+            "formatted_prompt": formatted_prompt,
+            "current_full_sequence": formatted_prompt,
+            "generated_thinking_history": "",
+            "generated_answer_history": "",
+            "think_closed": False,
+            "pred_prob": 0.0,
+            "prev_prob": None,
+            "thinking_steps": 0,
+            "probe_tokens": 0,
+            "thinking_tokens": 0,
+            "answer_tokens": 0,
+            "W_k": 0.0,
+            "W_k_components": {"m1": 0.0, "m2": 0.0, "m3": 0.0, "m4": 0.0},
+            "seen_entities": set(),
+            "seen_trigrams": set(),
+            "trial_answers": [],
+            "consecutive_loop_cycles": 0,
+            "m1_nudges": 0,
+            "oscillation_hits": 0,
+            "last_chunk_text": "",
+            "last_chunk_tokens": 0,
+            "last_weights": {"m1": 0.0, "m2": 0.0, "m3": 0.0, "m4": 0.0},
+            "step_trace": [],
+            "error_message": None,
+            "question_index": i,
+            "split": args.split,
+            "mode": args.mode,
+            "output_dict": {},
+        }
+        state.update(empty_flags())
+        questions_state[i] = state
+
+    active_indices = list(questions_state.keys())
+    already_done = sum(i in checkpoint.done for i in range(len(questions)))
+    pbar = tqdm(total=len(questions), initial=already_done, desc=f"mode={args.mode}")
+    start = time.time()
+
+    def mark_done(q_idx):
+        state = questions_state[q_idx]
+        record = state.get("output_dict")
+        if record:
+            checkpoint.add(record)
+        if q_idx in active_indices:
+            active_indices.remove(q_idx)
+            pbar.update(1)
+
+    def close_think(state):
+        if not state["think_closed"]:
+            if state["generated_thinking_history"].rstrip().endswith("</think>"):
+                state["generated_thinking_history"] += "\n\n"
+            else:
+                state["generated_thinking_history"] += "\n</think>\n\n"
+            state["think_closed"] = True
+
+    def go_answer(state, reason=None):
+        if reason:
+            apply_exit_flag(state, reason)
+        state["state"] = "needs_answer"
+
+    def go_answer_forcing(state, reason=None):
+        if reason:
+            apply_exit_flag(state, reason)
+        close_think(state)
+        state["state"] = "answer_forcing"
+
+    def handle_m1_trigger(state):
+        if args.m1_action == "nudge_then_af" and state["m1_nudges"] == 0:
+            state["m1_nudges"] += 1
+            state["consecutive_loop_cycles"] = 0
+            state["W_k"] = 0.0
+            state["generated_thinking_history"] += args.m1_nudge_str
+            state["current_full_sequence"] = (
+                state["formatted_prompt"] + state["generated_thinking_history"]
+            )
+            state["thinking_tokens"] = ntok(tokenizer, state["generated_thinking_history"])
+            state["state"] = "needs_thought_chunk"
+            return
+        go_answer_forcing(state, "verbatim_loop_exit")
+
+    while active_indices:
+        batch_prompts = []
+        batch_params = []
+        batch_info = []
+        count = 0
+        snapshot = active_indices[:]
+        for q_idx in snapshot:
+            if count >= args.batch_size:
+                break
+            state = questions_state[q_idx]
+            if state["state"] in ("finished", "error"):
+                continue
+            try:
+                seq_len = ntok(tokenizer, state["current_full_sequence"])
+                think_len = ntok(tokenizer, state["generated_thinking_history"])
+                initial_prompt_len = ntok(tokenizer, state["formatted_prompt"])
+                remaining_ctx = args.model_context_len - seq_len
+                prompt_for_batch = None
+                sampling = None
+                step_type = None
+
+                if state["state"] in ("needs_thought_chunk", "needs_prob_check") and remaining_ctx <= 0:
+                    state["state"] = "error"
+                    state["error_message"] = "Exceeded model context window"
+                    state["output_dict"] = build_output_dict(
+                        state,
+                        state["generated_thinking_history"] + "\n" + state["error_message"],
+                        args.record_traces,
+                    )
+                    mark_done(q_idx)
+                    continue
+
+                if state["state"] == "needs_thought_chunk":
+                    max_new = min(think_limit_tokens - think_len, remaining_ctx)
+                    if max_new <= 0:
+                        state["too_long"] = 1
+                        go_answer(state, "too_long")
+                    else:
+                        prompt_for_batch = state["current_full_sequence"]
+                        if state["thinking_steps"] < args.max_judge_steps:
+                            sampling = SamplingParams(
+                                max_tokens=min(args.block_tokens, max_new),
+                                temperature=args.temperature,
+                                top_p=args.top_p,
+                                stop=generation_stop_wait,
+                            )
+                        else:
+                            sampling = SamplingParams(
+                                max_tokens=min(args.block_tokens, max_new),
+                                temperature=args.temperature,
+                                top_p=args.top_p,
+                                stop=generation_stop_block,
+                            )
+                        step_type = "think"
+
+                elif state["state"] == "needs_prob_check":
+                    prompt_for_prob = state["current_full_sequence"] + answer_prompt_str
+                    probe_kwargs = dict(
+                        max_tokens=args.prob_check_max_tokens,
+                        temperature=0.0,
+                        stop=pred_prob_stop_tokens,
+                    )
+                    if needs_logprobs(args.mode):
+                        probe_kwargs["logprobs"] = 1
+                    sampling = SamplingParams(**probe_kwargs)
+                    prompt_for_batch = prompt_for_prob
+                    step_type = "prob_check_gen"
+
+                if state["state"] == "needs_answer":
+                    close_think(state)
+                    final_prompt = state["formatted_prompt"] + state["generated_thinking_history"]
+                    mode, max_new_ans = compute_answer_budget(
+                        total_max_len=args.max_len,
+                        model_context_len=args.model_context_len,
+                        initial_prompt_len=initial_prompt_len,
+                        answer_prompt_len=ntok(tokenizer, final_prompt),
+                        af_enabled=(args.af == 1),
+                        af_reserve_tokens=effective_af_reserve,
+                        af_suffix_tokens=af_suffix_tokens,
+                    )
+                    if mode == "skip":
+                        state["state"] = "finished"
+                        state["output_dict"] = build_output_dict(
+                            state,
+                            state["generated_thinking_history"] + "\nSkipped answer (length).",
+                            args.record_traces,
+                        )
+                        mark_done(q_idx)
+                        continue
+                    if mode == "answer_forcing":
+                        state["state"] = "answer_forcing"
+                    else:
+                        prompt_for_batch = final_prompt
+                        sampling = SamplingParams(
+                            max_tokens=max_new_ans,
+                            temperature=args.temperature,
+                            stop=answer_stop_tokens,
+                            top_p=args.top_p,
+                        )
+                        step_type = "answer"
+
+                if state["state"] == "answer_forcing":
+                    af_prompt = (
+                        state["formatted_prompt"]
+                        + state["generated_thinking_history"]
+                        + state["generated_answer_history"]
+                        + af_suffix
+                    )
+                    af_budget = compute_af_budget(
+                        total_max_len=args.max_len,
+                        model_context_len=args.model_context_len,
+                        initial_prompt_len=initial_prompt_len,
+                        af_prompt_len=ntok(tokenizer, af_prompt),
+                        af_max_tokens=args.af_max_tokens,
+                    )
+                    if af_budget <= 0:
+                        state["state"] = "finished"
+                        state["output_dict"] = build_output_dict(
+                            state,
+                            state["generated_thinking_history"] + state["generated_answer_history"],
+                            args.record_traces,
+                        )
+                        mark_done(q_idx)
+                        continue
+                    state["af_triggered"] = 1
+                    prompt_for_batch = af_prompt
+                    sampling = SamplingParams(
+                        max_tokens=af_budget,
+                        temperature=0.0,
+                        stop=af_stop_tokens,
+                    )
+                    step_type = "answer_exit"
+
+                if prompt_for_batch is None:
+                    state["state"] = "error"
+                    state["error_message"] = f"No prompt for state {state['state']}"
+                    state["output_dict"] = build_output_dict(
+                        state, state["error_message"], args.record_traces
+                    )
+                    mark_done(q_idx)
+                    continue
+
+                batch_prompts.append(prompt_for_batch)
+                batch_params.append(sampling)
+                batch_info.append((q_idx, step_type))
+                count += 1
+            except Exception as e:
+                state["state"] = "error"
+                state["error_message"] = str(e)
+                state["output_dict"] = build_output_dict(state, str(e), args.record_traces)
+                mark_done(q_idx)
+
+        if not batch_prompts:
+            stuck = [i for i in active_indices if questions_state[i]["state"] not in ("finished", "error")]
+            if not stuck:
+                break
+            for q_idx in list(stuck):
+                questions_state[q_idx]["state"] = "error"
+                questions_state[q_idx]["error_message"] = "Unable to generate batch request"
+                questions_state[q_idx]["output_dict"] = build_output_dict(
+                    questions_state[q_idx], "batch abort", args.record_traces
+                )
+                mark_done(q_idx)
+            break
+
+        batch_outputs = llm.generate(batch_prompts, batch_params, use_tqdm=False)
+        for i, output in enumerate(batch_outputs):
+            q_idx, step_type = batch_info[i]
+            state = questions_state[q_idx]
+            if state["state"] in ("finished", "error"):
+                continue
+            try:
+                if not output.outputs:
+                    raise ValueError("empty vLLM output")
+                completion = output.outputs[0]
+                generated_text = completion.text
+                generated_ids = completion.token_ids or []
+                last_token_id = generated_ids[-1] if generated_ids else None
+
+                if step_type == "think":
+                    history_before = state["generated_thinking_history"]
+                    state["generated_thinking_history"] += generated_text
+                    state["current_full_sequence"] = (
+                        state["formatted_prompt"] + state["generated_thinking_history"]
+                    )
+                    delta_t = len(generated_ids)
+                    stop_reason = getattr(completion, "stop_reason", None)
+                    state["last_stop_cue"] = (
+                        stop_reason if stop_reason in continue_strs else None
+                    )
+                    state["last_chunk_text"] = generated_text
+                    state["last_chunk_tokens"] = delta_t
+                    state["thinking_tokens"] = ntok(tokenizer, state["generated_thinking_history"])
+                    state["thinking_steps"] += 1
+
+                    w1, overlap = compute_verbatim_loop_weight(
+                        generated_text,
+                        history_before,
+                        n=args.ngram_n,
+                        threshold=args.ngram_overlap_thr,
+                    )
+                    if "m1" in active:
+                        if w1 >= 1.0:
+                            state["consecutive_loop_cycles"] += 1
+                        else:
+                            state["consecutive_loop_cycles"] = 0
+                    w2, nu, seen_e, seen_t = compute_novelty_weight(
+                        generated_text, state["seen_entities"], state["seen_trigrams"]
+                    )
+                    state["seen_entities"] = seen_e
+                    state["seen_trigrams"] = seen_t
+                    weights = {"m1": w1 if "m1" in active else 0.0, "m2": w2 if "m2" in active else 0.0, "m3": 0.0, "m4": 0.0}
+                    state["last_weights"] = weights
+                    state["last_nu"] = nu
+                    state["last_overlap"] = overlap
+
+                    if last_token_id in last_token_ids or "</think>" in generated_text:
+                        go_answer(state, "regular_end")
+                        continue
+
+                    if "m1" in active and state["consecutive_loop_cycles"] >= args.loop_cycles_stop:
+                        w = combine_weights(weights, active)
+                        state["W_k"] += w * delta_t
+                        for key in ("m1", "m2"):
+                            if key in active:
+                                state["W_k_components"][key] += weights[key] * delta_t
+                        handle_m1_trigger(state)
+                        continue
+
+                    if not needs_probe(args.mode):
+                        w = combine_weights(weights, active)
+                        state["W_k"] += w * delta_t
+                        for key in ("m1", "m2"):
+                            if key in active:
+                                state["W_k_components"][key] += weights[key] * delta_t
+                        if args.record_traces:
+                            state["step_trace"].append(
+                                {
+                                    "step": state["thinking_steps"],
+                                    "thinking_tokens": state["thinking_tokens"],
+                                    "delta_t": delta_t,
+                                    "W_k": state["W_k"],
+                                    "weights": dict(weights),
+                                    "overlap": overlap,
+                                    "nu": nu,
+                                }
+                            )
+                        reason = maybe_stop_after_chunk(args, state, active, weights)
+                        if reason == "verbatim_loop_exit":
+                            handle_m1_trigger(state)
+                        elif reason:
+                            go_answer(state, reason)
+                        else:
+                            cue = state.get("last_stop_cue")
+                            if (
+                                cue
+                                and state["thinking_steps"] < args.max_judge_steps
+                                and not any(
+                                    state["current_full_sequence"].strip().endswith(s)
+                                    for s in continue_strs
+                                )
+                            ):
+                                state["current_full_sequence"] += cue
+                                state["generated_thinking_history"] += cue
+                            state["state"] = "needs_thought_chunk"
+                    else:
+                        state["state"] = "needs_prob_check"
+
+                elif step_type == "prob_check_gen":
+                    state["probe_tokens"] += len(generated_ids)
+                    trial = generated_text
+                    norm = normalize_trial_answer(trial, args.dataset)
+                    w3, oscillating = 0.0, False
+                    if "m3" in active:
+                        w3, oscillating = compute_oscillation_weight(norm, state["trial_answers"])
+                        if oscillating:
+                            state["oscillation_hits"] += 1
+                    if norm:
+                        state["trial_answers"].append(norm)
+
+                    c_k = 0.0
+                    w4 = 0.0
+                    if "m4" in active:
+                        c_k = compute_bottom_penalized_confidence(logprobs_list=completion.logprobs)
+                        w4, _delta = compute_drift_weight(c_k, state["prev_prob"])
+                    state["pred_prob"] = c_k if "m4" in active else state["pred_prob"]
+
+                    weights = dict(state["last_weights"])
+                    weights["m3"] = w3 if "m3" in active else 0.0
+                    weights["m4"] = w4 if "m4" in active else 0.0
+                    w = combine_weights(weights, active)
+                    delta_t = state["last_chunk_tokens"]
+                    state["W_k"] += w * delta_t
+                    for key in ("m1", "m2", "m3", "m4"):
+                        if key in active:
+                            state["W_k_components"][key] += weights[key] * delta_t
+                    state["last_weights"] = weights
+
+                    if args.record_traces:
+                        state["step_trace"].append(
+                            {
+                                "step": state["thinking_steps"],
+                                "thinking_tokens": state["thinking_tokens"],
+                                "delta_t": delta_t,
+                                "W_k": state["W_k"],
+                                "weights": dict(weights),
+                                "overlap": state.get("last_overlap"),
+                                "nu": state.get("last_nu"),
+                                "trial_text": trial,
+                                "trial_norm": norm,
+                                "pred_prob": c_k,
+                                "c_k": c_k,
+                                "oscillating": oscillating,
+                            }
+                        )
+
+                    think_len = ntok(tokenizer, state["generated_thinking_history"])
+                    if think_len >= think_limit_tokens - 50:
+                        state["too_long"] = 1
+                        go_answer(state, "too_long")
+                    else:
+                        reason = maybe_stop_after_probe(args, state, active, weights)
+                        if reason == "verbatim_loop_exit":
+                            handle_m1_trigger(state)
+                        elif reason:
+                            go_answer(state, reason)
+                        else:
+                            cue = state.get("last_stop_cue")
+                            if (
+                                cue
+                                and state["thinking_steps"] < args.max_judge_steps
+                                and not any(
+                                    state["current_full_sequence"].strip().endswith(s)
+                                    for s in continue_strs
+                                )
+                            ):
+                                state["current_full_sequence"] += cue
+                                state["generated_thinking_history"] += cue
+                            state["state"] = "needs_thought_chunk"
+                    state["prev_prob"] = state["pred_prob"] if "m4" in active else state["prev_prob"]
+
+                elif step_type == "answer":
+                    state["generated_answer_history"] += generated_text
+                    state["answer_tokens"] = ntok(tokenizer, state["generated_answer_history"])
+                    if args.af == 1 and not has_complete_boxed(state["generated_answer_history"]):
+                        state["state"] = "answer_forcing"
+                    else:
+                        state["state"] = "finished"
+                        final = state["generated_thinking_history"] + state["generated_answer_history"]
+                        state["output_dict"] = build_output_dict(state, final, args.record_traces)
+                        mark_done(q_idx)
+
+                elif step_type == "answer_exit":
+                    state["probe_tokens"] += len(generated_ids)
+                    closed = close_unbalanced_boxed_tail(generated_text)
+                    if closed:
+                        state["generated_answer_history"] += af_suffix + closed
+                    state["answer_tokens"] = ntok(tokenizer, state["generated_answer_history"])
+                    state["state"] = "finished"
+                    final = state["generated_thinking_history"] + state["generated_answer_history"]
+                    state["output_dict"] = build_output_dict(state, final, args.record_traces)
+                    mark_done(q_idx)
+            except Exception as e:
+                state["state"] = "error"
+                state["error_message"] = str(e)
+                state["output_dict"] = build_output_dict(state, f"Error: {e}", args.record_traces)
+                mark_done(q_idx)
+
+    pbar.close()
+    checkpoint.flush()
+    elapsed = time.time() - start
+    print(f"Finished mode={args.mode}: {len(checkpoint.done)} rows in {elapsed:.1f}s -> {output_file}")
+
+
+if __name__ == "__main__":
+    main()
