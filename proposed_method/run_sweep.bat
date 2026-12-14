@@ -36,7 +36,7 @@ if not exist "%PYTHON%" (
 )
 
 rem ---------- DANH SACH JOB (sua o day) ----------
-call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m0  16  || exit /b 1
+call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m0  8  || exit /b 1
 call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k   m1  32  || exit /b 1
 call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m1  32  || exit /b 1
 call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k   m2  32  || exit /b 1
