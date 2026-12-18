@@ -1,4 +1,4 @@
-"""Independent stagnation detectors (M1–M4). No DEER RQ3 imports."""
+"""Independent stagnation detectors (M1–M5). No DEER RQ3 imports."""
 
 from __future__ import annotations
 
@@ -21,6 +21,15 @@ OSCILLATION_WEIGHT = 0.8
 CONF_GEO_WEIGHT = 0.7
 CONF_MIN_WEIGHT = 0.3
 DRIFT_SCALE = 0.5
+
+# M5: Token-Effort vs. Confidence Divergence (TECD) defaults
+TECD_ALPHA = 0.30
+TECD_GAMMA = 1.0
+TECD_DELTA_MIN = 0.01
+TECD_T_MIN = 512
+TECD_W_MAX = 512.0
+TECD_M_STAG = 3
+TECD_TAU_VOL = 0.08
 
 _NUM_PATTERN = r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _INT_RE = re.compile(r"(?<![\w.\\])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?!\.\d)(?!,\d{3})")
@@ -326,21 +335,37 @@ def normalize_trial_answer(trial_text: str, dataset: str = "") -> str:
     return canonicalize_answer(trial_text or "")
 
 
+def compute_trial_stagnation(
+    norm_ans: str,
+    answer_history: Sequence[str],
+    weight: float = OSCILLATION_WEIGHT,
+) -> Tuple[float, str]:
+    """M3: classify current trial answer as ``'oscillation'``, ``'repetition'``, or ``'none'``.
+
+    - ``'oscillation'`` (ping-pong): ``norm_ans != prev`` and ``norm_ans`` appeared earlier.
+    - ``'repetition'``: ``norm_ans == prev`` (consecutive repeat of the previous trial answer).
+    - ``'none'``: empty answer, empty history, or a genuinely new answer.
+    """
+    if not norm_ans:
+        return 0.0, "none"
+    hist = [a for a in answer_history if a]
+    if not hist:
+        return 0.0, "none"
+    if norm_ans == hist[-1]:
+        return weight, "repetition"
+    if norm_ans in hist[:-1]:
+        return weight, "oscillation"
+    return 0.0, "none"
+
+
 def compute_oscillation_weight(
     norm_ans: str,
     answer_history: Sequence[str],
     weight: float = OSCILLATION_WEIGHT,
 ) -> Tuple[float, bool]:
-    """M3: ping-pong if current ≠ previous but current appeared earlier."""
-    if not norm_ans:
-        return 0.0, False
-    hist = [a for a in answer_history if a]
-    if len(hist) < 2:
-        return 0.0, False
-    prev = hist[-1]
-    earlier = hist[:-1]
-    oscillating = norm_ans != prev and norm_ans in earlier
-    return (weight if oscillating else 0.0), oscillating
+    """M3 compatibility wrapper returning ``(w3, is_stagnant)``."""
+    w, kind = compute_trial_stagnation(norm_ans, answer_history, weight=weight)
+    return w, (kind != "none")
 
 
 def _token_probs_from_logprobs(logprobs_list) -> list[float]:
@@ -394,3 +419,192 @@ def combine_weights(weights: dict[str, float], active: Iterable[str]) -> float:
     active_set = set(active)
     vals = [float(weights[k]) for k in active_set if k in weights]
     return max(vals) if vals else 0.0
+
+
+# ---------------------------------------------------------------------------
+# M5: Token-Effort vs. Confidence Divergence (TECD)
+# ---------------------------------------------------------------------------
+
+_LOG_PROB_FLOOR = math.log(1e-12)
+
+
+def _extract_logprobs(
+    logprobs_list,
+    token_ids: Optional[Sequence[int]] = None,
+    skip_first: bool = False,
+) -> list[float]:
+    """Extract per-token log-probabilities from vLLM ``completion.logprobs``.
+
+    Prefers the entry matching ``token_ids[i]`` when available, falling back
+    to the first entry in each step dict.
+    """
+    vals: list[float] = []
+    if not logprobs_list:
+        return vals
+    for i, entry in enumerate(logprobs_list):
+        if skip_first and i == 0:
+            continue
+        if entry is None:
+            continue
+        try:
+            if isinstance(entry, dict):
+                if not entry:
+                    continue
+                obj = None
+                if token_ids is not None and i < len(token_ids):
+                    obj = entry.get(token_ids[i])
+                if obj is None:
+                    obj = next(iter(entry.values()))
+                logp = float(obj.logprob) if hasattr(obj, "logprob") else float(obj)
+            elif hasattr(entry, "logprob"):
+                logp = float(entry.logprob)
+            else:
+                logp = float(entry)
+        except (TypeError, ValueError, AttributeError, IndexError, StopIteration):
+            continue
+        if not math.isfinite(logp):
+            continue
+        vals.append(max(min(logp, 0.0), _LOG_PROB_FLOOR))
+    return vals
+
+
+def compute_logprob_volatility(
+    logprobs_list=None,
+    logprobs: Optional[Iterable[float]] = None,
+    token_ids: Optional[Sequence[int]] = None,
+    skip_first: bool = False,
+) -> float:
+    """Population standard deviation of token log-probabilities."""
+    if logprobs is not None:
+        vals = [
+            max(min(float(lp), 0.0), _LOG_PROB_FLOOR)
+            for lp in logprobs
+            if math.isfinite(float(lp))
+        ]
+    else:
+        vals = _extract_logprobs(logprobs_list, token_ids=token_ids, skip_first=skip_first)
+    if len(vals) <= 1:
+        return 0.0
+    mean_lp = sum(vals) / len(vals)
+    var = sum((lp - mean_lp) ** 2 for lp in vals) / len(vals)
+    return math.sqrt(max(0.0, var))
+
+
+def compute_think_volatility(
+    logprobs_list=None,
+    logprobs: Optional[Iterable[float]] = None,
+    token_ids: Optional[Sequence[int]] = None,
+    min_tokens: int = 2,
+) -> Optional[float]:
+    """M5 thinking-chunk volatility ``sigma_think,k``.
+
+    Returns ``None`` when fewer than ``min_tokens`` logprobs are available so
+    empty or single-token chunks cannot falsely trigger Loop Collapse.
+    """
+    if logprobs is not None:
+        vals = [
+            max(min(float(lp), 0.0), _LOG_PROB_FLOOR)
+            for lp in logprobs
+            if math.isfinite(float(lp))
+        ]
+    else:
+        vals = _extract_logprobs(logprobs_list, token_ids=token_ids, skip_first=False)
+    if len(vals) < min_tokens:
+        return None
+    return compute_logprob_volatility(logprobs=vals)
+
+
+def compute_tecd_information_value(
+    logprobs_list=None,
+    logprobs: Optional[Iterable[float]] = None,
+    probs: Optional[Iterable[float]] = None,
+    token_ids: Optional[Sequence[int]] = None,
+    alpha: float = TECD_ALPHA,
+    gamma: float = TECD_GAMMA,
+    skip_first: bool = True,
+) -> Tuple[float, float, float]:
+    """M5 Information Value ``V_k = c_k * exp(-gamma * sigma_trial,k)``.
+
+    Returns ``(V_k, c_k, sigma_trial_k)``.
+    """
+    if probs is not None:
+        p_vals = [max(min(float(p), 1.0), 1e-12) for p in probs]
+        lp_vals = [math.log(p) for p in p_vals]
+    elif logprobs is not None:
+        lp_vals = [
+            max(min(float(lp), 0.0), _LOG_PROB_FLOOR)
+            for lp in logprobs
+            if math.isfinite(float(lp))
+        ]
+        p_vals = [math.exp(lp) for lp in lp_vals]
+    else:
+        lp_vals = _extract_logprobs(logprobs_list, token_ids=token_ids, skip_first=skip_first)
+        p_vals = [math.exp(lp) for lp in lp_vals]
+
+    if not p_vals:
+        return 0.0, 0.0, 0.0
+
+    mean_lp = sum(lp_vals) / len(lp_vals)
+    geomean = math.exp(mean_lp)
+    c_k = (1.0 - alpha) * geomean + alpha * min(p_vals)
+    sigma_trial = compute_logprob_volatility(logprobs=lp_vals)
+    v_k = c_k * math.exp(-gamma * sigma_trial)
+    return v_k, c_k, sigma_trial
+
+
+def update_tecd_divergence(
+    v_k: float,
+    v_prev: Optional[float],
+    delta_t: int,
+    w_prev: float,
+    m_stag_prev: int,
+    delta_min: float = TECD_DELTA_MIN,
+) -> Tuple[float, int, Optional[float], Optional[float], float]:
+    """M5 divergence and stagnation-budget update.
+
+    Returns ``(W_k, m_stag, delta_V_k, eta_k, w5)``:
+    - Step ``k == 1`` (``v_prev is None``): ``W_1 = 0.0, m_stag = 0``.
+    - Progress (``delta_V_k > delta_min``): reset ``m_stag = 0``, keep ``W_k = W_{k-1}``.
+    - Divergence (``delta_V_k <= delta_min``): ``W_k = W_{k-1} + delta_t``,
+      ``m_stag = m_stag_prev + 1``.
+    """
+    if v_prev is None:
+        return 0.0, 0, None, None, 0.0
+
+    delta_v = float(v_k) - float(v_prev)
+    dt = max(0, int(delta_t))
+    eta_k = (delta_v / dt) if dt > 0 else 0.0
+    if delta_v > delta_min:
+        return float(w_prev), 0, delta_v, eta_k, 0.0
+    return float(w_prev) + float(dt), int(m_stag_prev) + 1, delta_v, eta_k, 1.0
+
+
+def decide_tecd_exit(
+    t_k: int,
+    w_k: float,
+    m_stag: int,
+    sigma_think_k: Optional[float],
+    sigma_think_prev: Optional[float],
+    t_min: int = TECD_T_MIN,
+    w_max: float = TECD_W_MAX,
+    m_stag_stop: int = TECD_M_STAG,
+    tau_vol: float = TECD_TAU_VOL,
+    b_max: Optional[int] = None,
+) -> Optional[str]:
+    """M5 online stopping decision.
+
+    Returns one of ``"tecd_churning_exit"``, ``"tecd_loop_collapse_exit"``,
+    ``"tecd_budget_cap"``, or ``None`` to continue reasoning.
+    """
+    if t_k >= t_min and w_k >= w_max and m_stag >= m_stag_stop:
+        return "tecd_churning_exit"
+    if (
+        sigma_think_k is not None
+        and sigma_think_prev is not None
+        and sigma_think_k < tau_vol
+        and sigma_think_prev < tau_vol
+    ):
+        return "tecd_loop_collapse_exit"
+    if b_max is not None and t_k >= b_max:
+        return "tecd_budget_cap"
+    return None

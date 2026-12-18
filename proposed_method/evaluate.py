@@ -24,6 +24,9 @@ EXIT_FLAGS = (
     "high_prob",
     "stagnation_fold",
     "low_fold",
+    "tecd_churning_exit",
+    "tecd_loop_collapse_exit",
+    "tecd_budget_cap",
     "too_long",
     "af_triggered",
 )
@@ -179,6 +182,8 @@ def pair_compare(method_g, base_g):
                 "high_prob",
                 "stagnation_fold",
                 "low_fold",
+                "tecd_churning_exit",
+                "tecd_loop_collapse_exit",
             )
         )
         if early_stop:

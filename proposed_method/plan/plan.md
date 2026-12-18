@@ -8,7 +8,7 @@ Vanilla long-chain-of-thought generation on SLMs (baseline: `DEER/eda/check_toke
 
 1. **Verbatim loops** — the model repeats 1–2 paragraphs almost word-for-word.
 2. **Paraphrase rumination** — wording changes but no new numbers, equations, or facts appear.
-3. **Ping-pong answers** — trial answers oscillate (e.g. `5 → 6 → 5 → 6`) even when new digits appear in the rationale.
+3. **Trial-answer stagnation (oscillation & repetition)** — trial answers either oscillate between prior answers (e.g. `5 → 6 → 5 → 6`) or repeatedly lock onto the same answer (e.g. `5 → 6 → 6 → 6`) even when new digits appear in the rationale.
 4. **Low-confidence drift** — new tokens keep arriving while probe confidence is flat or falling.
 
 The controller accumulates a **stagnation budget** $W_k$ and stops thinking when the budget (or a method-specific hard stop) is hit, then emits a final answer (with optional 2-stage Answer Forcing).
@@ -38,7 +38,7 @@ $$
 
 Standalone modes keep only one detector in $A$, so each method can be scored independently. Combined modes take the **maximum** stall score among the active detectors, then add that fraction of the chunk’s tokens to $W_k$.
 
-## 3. Four detectors
+## 3. Detectors (M1–M5)
 
 ### 3.1 M1 — Verbatim loop (`compute_verbatim_loop_weight`)
 
@@ -88,23 +88,24 @@ $P_{90}(W_{\mathrm{correct}}^{(2)})$ is the 90th percentile of $W^{(2)}$ on **co
 
 Zero extra model forward pass. No embedding model.
 
-### 3.3 M3 — Ping-pong trial answers (`normalize_trial_answer`, `compute_oscillation_weight`)
+### 3.3 M3 — Trial-Answer Stagnation: Oscillation and Repetition (`normalize_trial_answer`, `compute_oscillation_weight`)
 
 - At each chunk boundary, greedy probe (`max_tokens=20`, stop at boxed close) after the suffix `\n**Final Answer**\n\boxed`.
 - Canonicalize the trial answer $\hat{a}_k$ via `utils/parser.extract_answer` plus numeric/LaTeX normalization so `6.0`, `\frac{12}{2}`, and `6` match.
-- Oscillation (ping-pong) if the current answer changed **and** it already appeared earlier (not just last step):
+- Stagnation hit (unified for both **oscillation** and **repetition**) if the current trial answer already appeared in any previous step (requires $k \ge 2$):
 
 $$
-\hat{a}_k \neq \hat{a}_{k-1}
-\quad\text{and}\quad
-\hat{a}_k \in \{\hat{a}_1, \hat{a}_2, \dots, \hat{a}_{k-2}\}
+\hat{a}_k \in \{\hat{a}_1, \hat{a}_2, \dots, \hat{a}_{k-1}\}
 $$
 
-Then $w_k^{(3)} = 0.8$. Otherwise $w_k^{(3)} = 0$.
+Then $w_k^{(3)} = 0.8$ (and increment `oscillation_hits`). Otherwise $w_k^{(3)} = 0$.
 
 - **Standalone stop:** `oscillation_hits >= 2` **or** $W_k^{(3)} \ge W_{\mathrm{ref}}^{(3)}$.
 
-> Example of a hit: trial answers `5 → 6 → 5`. The third `5` is not equal to the previous `6`, but it already showed up earlier.
+> Examples (with default `oscillation_hits_stop = 2`):
+> - **Oscillation (ping-pong):** `5 → 6 → 5 → 6` hits at step 3 (`5 ∈ {5, 6}`) and step 4 (`6 ∈ {5, 6, 5}`) → **stop at step 4**.
+> - **Repetition (lock-in):** `5 → 6 → 6 → 6` hits at step 3 (`6 ∈ {5, 6}`) and step 4 (`6 ∈ {5, 6, 6}`) → **stop at step 4**; `6 → 6 → 6` hits at steps 2 and 3 → **stop at step 3**.
+> - **Progress (no hit):** `5 → 6 → 7 → 8` never triggers.
 
 Requires a short probe (no logprobs required).
 
@@ -150,11 +151,55 @@ Length ratio $t_k / T_{\mathrm{ref}}$ is **not** used; the controller uses the s
 
 Requires probe + logprobs. Calibration code is local (`calibration.py`); it does not import `rq3_calibration_only`.
 
+### 3.5 M5 — Token-Effort vs. Confidence Divergence / TECD (`compute_tecd_information_value`, `compute_think_volatility`, `update_tecd_divergence`, `decide_tecd_exit`)
+
+Online, **training-free and calibration-free** early-stopping monitor (no CRC calibration and no upper confidence threshold — easy problems terminate naturally via `</think>`).
+
+- **Token Effort:** instantaneous effort $\Delta t_k$ (tokens generated in chunk $k$) and cumulative effort $T_k = \sum_{j=1}^{k} \Delta t_j$.
+- **Information Value ($V_k \in [0, 1]$):** from greedy trial probing (`prob_check_gen`, `logprobs=1`, skipping opening `{`) with $m$ answer tokens having probabilities $p_{k,1}, \dots, p_{k,m}$ and logprobs $\ell_{k,j} = \log p_{k,j}$:
+
+$$
+c_k = (1 - \alpha)\left(\prod_{j=1}^{m} p_{k,j}\right)^{1/m} + \alpha \min_{1 \le j \le m} p_{k,j}
+\qquad (\alpha = 0.30)
+$$
+
+$$
+\sigma_{\mathrm{trial}, k} = \sqrt{\frac{1}{m}\sum_{j=1}^{m}\left(\ell_{k,j} - \bar{\ell}_k\right)^2},
+\qquad
+V_k = c_k \cdot \exp\bigl(-\gamma\,\sigma_{\mathrm{trial}, k}\bigr)
+\qquad (\gamma = 1.0)
+$$
+
+- **Thinking-chunk volatility ($\sigma_{\mathrm{think}, k}$):** population std of logprobs over all $\Delta t_k$ thinking tokens in chunk $k$ (`logprobs=1` enabled on `think` chunks for `m5`; returns `None` when `< 2` tokens to avoid false triggers on empty/1-token chunks).
+- **Divergence & Stagnation Budget ($W_k$):**
+  - Initialize at $k = 1$: $W_1 = 0$, $m_{\mathrm{stag}} = 0$.
+  - For $k \ge 2$, compute $\Delta V_k = V_k - V_{k-1}$ and marginal efficiency $\eta_k = \Delta V_k / \Delta t_k$:
+    - **Progress** ($\Delta V_k > \delta_{\min}$): reset $m_{\mathrm{stag}} = 0$ and keep $W_k = W_{k-1}$ ($w_k^{(5)} = 0.0$).
+    - **Divergence / Stagnation** ($\Delta V_k \le \delta_{\min}$): $W_k = W_{k-1} + \Delta t_k$ and $m_{\mathrm{stag}} \leftarrow m_{\mathrm{stag}} + 1$ ($w_k^{(5)} = 1.0$).
+- **Online Stopping Rules** (followed by clean 2-stage Answer Forcing via `go_answer`):
+  - **Churning Stop** (`tecd_churning_exit`): $T_k \ge T_{\min} \;\land\; W_k \ge W_{\max} \;\land\; m_{\mathrm{stag}} \ge M$.
+  - **Loop Collapse** (`tecd_loop_collapse_exit`): $\sigma_{\mathrm{think}, k} < \tau_{\mathrm{vol}} \;\land\; \sigma_{\mathrm{think}, k-1} < \tau_{\mathrm{vol}}$.
+  - **Hard Budget Cap** (`tecd_budget_cap`, also sets `too_long=1`): $T_k \ge B_{\max}$.
+
+| CLI Flag | Symbol | Default | Role |
+| --- | --- | --- | --- |
+| `--tecd_alpha` | $\alpha$ | `0.30` | Weakest-token penalty weight in $c_k$ |
+| `--tecd_gamma` | $\gamma$ | `1.0` | Trial-volatility discount in $V_k$ |
+| `--tecd_delta_min` | $\delta_{\min}$ | `0.01` | Minimum $\Delta V_k$ to count as progress |
+| `--tecd_t_min` | $T_{\min}$ | `512` | Minimum cumulative effort before Churning Stop |
+| `--tecd_w_max` | $W_{\max}$ | `512.0` | Cumulative stagnant token budget threshold |
+| `--tecd_m_stag` | $M$ | `3` | Consecutive stagnant steps required for Churning Stop |
+| `--tecd_tau_vol` | $\tau_{\mathrm{vol}}$ | `0.08` | Thinking-logprob volatility floor for Loop Collapse |
+| `--tecd_b_max` | $B_{\max}$ | `think_ratio * max_tokens` | Hard thinking-token cap |
+| `--tecd_atp_cues` | — | `"Wait,Alternatively"` | Comma-separated ATP stop cues for `m5` |
+
+Requires probe + logprobs on both `think` and `prob_check_gen`. Standalone mode `m5` only (`full` and `loo_no_*` remain M1–M4).
+
 ## 4. Hybrid chunking
 
 Shared by every method except vanilla `M0` / `M0+AF`:
 
-1. While `thinking_steps < max_judge_steps` (default 10): generate with stop `["Wait", "</think>", EOS]`.
+1. While `thinking_steps < max_judge_steps` (default 10): generate with stop `["Wait", "</think>", EOS]` (for `m5`, ATP cues come from `--tecd_atp_cues`, default `Wait,Alternatively`, and `think` requests `logprobs=1`).
 2. After that: generate **up to 512 tokens** per chunk, stop only on `</think>` / EOS (loop detector still runs).
 3. Thinking budget: `think_ratio * max_tokens` (default `0.9 * 16000`). Hitting the cap sets `too_long=1` and moves to the answer phase.
 4. Answer phase: normal completion, then 2-stage AF if `\boxed{...}` is missing (`utils.exit_guards`).
@@ -171,6 +216,7 @@ Each row is a **separate run**. Methods are not stacked unless the mode name say
 | `m2` | M2 | no | Stop when $W^{(2)} \ge W_{\mathrm{ref}}^{(2)}$ |
 | `m3` | M3 | yes | 2 oscillation hits **or** $W^{(3)} \ge W_{\mathrm{ref}}^{(3)}$ |
 | `m4` | M4 | yes + logprobs | CRC corridor on $W^{(4)} / W_{\mathrm{ref}}$ |
+| `m5` | M5 (TECD) | yes + think & probe logprobs | Calibration-free: Churning ($T_k \ge T_{\min} \land W_k \ge W_{\max} \land m_{\mathrm{stag}} \ge M$), Loop Collapse ($\sigma_{\mathrm{think}, k}, \sigma_{\mathrm{think}, k-1} < \tau_{\mathrm{vol}}$), or Hard Cap ($T_k \ge B_{\max}$) |
 | `m1_m2` | M1, M2 | no | $w = \max(w^{(1)}, w^{(2)})$ + M1 hard stop + $W \ge W_{\mathrm{ref}}$ |
 | `m3_m4` | M3, M4 | yes + logprobs | $w = \max(w^{(3)}, w^{(4)})$ + M3 hits + CRC |
 | `full` | M1–M4 | yes + logprobs | $w = \max_i w^{(i)}$, M1 hard stop, CRC on $W / W_{\mathrm{ref}}$ |
@@ -232,7 +278,7 @@ $$
 
 ### Axis 4 — Diagnostics
 
-- Exit mix: `regular_end`, `verbatim_loop_exit`, `novelty_exit`, `oscillation_exit`, `high_prob`, `stagnation_fold`, `too_long`, with accuracy **conditional on exit**.
+- Exit mix: `regular_end`, `verbatim_loop_exit`, `novelty_exit`, `oscillation_exit`, `high_prob`, `stagnation_fold`, `tecd_churning_exit`, `tecd_loop_collapse_exit`, `tecd_budget_cap`, `too_long`, with accuracy **conditional on exit**.
 - **Trigger precision:** among early stops, fraction where `M0` was wrong, hit the ceiling, or used at least $2\times$ as many tokens for the same graded answer.
 - **Acc per 1k tokens:** `strict_acc / (avg_total_tokens / 1000)`.
 - Pareto: CR is useful if accuracy does not drop more than 1 percentage point:
@@ -269,7 +315,7 @@ Suggested protocol:
 | Path | Role |
 | --- | --- |
 | `proposed_method/plan/plan.md` | This spec |
-| `proposed_method/detectors.py` | M1–M4 pure functions |
+| `proposed_method/detectors.py` | M1–M5 pure functions |
 | `proposed_method/calibration.py` | $W_{\mathrm{ref}}$ + CRC grid search |
 | `proposed_method/run_io.py` | jsonl, metadata, checkpoints, mode map |
 | `proposed_method/run_baseline.py` | `m0` / `m0_af` |
@@ -291,6 +337,7 @@ python proposed_method/run_method.py --mode m1 --model_name_or_path ./Qwen3-1.7B
 python proposed_method/run_method.py --mode m2 --w_ref 512 --dataset gsm8k
 python proposed_method/run_method.py --mode m3 --dataset gsm8k
 python proposed_method/run_method.py --mode m4 --conformal_config proposed_method/outputs/.../conformal_params.json
+python proposed_method/run_method.py --mode m5 --model_name_or_path ./Qwen3-1.7B --dataset gsm8k --split test
 
 # Union and LOO
 python proposed_method/run_method.py --mode full --conformal_config ...

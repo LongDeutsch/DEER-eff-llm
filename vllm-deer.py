@@ -164,6 +164,7 @@ def parse_args():
     
     # Hardcoded 20
     parser.add_argument('--prob_check_max_tokens', type=int, default=20, help="Max tokens for probability check phase") # Max tokens for answer inducing
+    parser.add_argument('--enforce_eager', type=int, default=1, help="1: eager mode (default, stable on Windows); 0: allow CUDA Graphs")
     
     args = parser.parse_args()
     return args
@@ -192,7 +193,7 @@ def main():
             trust_remote_code=True,
             # CUDA graph replay aborts Triton on this Windows GPU once a
             # sequence grows past a few thousand tokens.
-            enforce_eager=True,
+            enforce_eager=bool(args.enforce_eager),
         )
         print("vLLM LLM engine initialized successfully.")
 

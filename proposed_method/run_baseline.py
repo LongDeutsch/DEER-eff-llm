@@ -49,6 +49,7 @@ def parse_args():
     p.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--enable_prefix_caching", type=int, default=1)
+    p.add_argument("--enforce_eager", type=int, default=1)
     p.add_argument("--max_generated_tokens", "--max-len", type=int, default=16000, dest="max_len")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--top_p", type=float, default=1.0)
@@ -103,7 +104,7 @@ def main():
         gpu_memory_utilization=args.gpu_memory_utilization,
         trust_remote_code=True,
         enable_prefix_caching=bool(args.enable_prefix_caching),
-        enforce_eager=True,
+        enforce_eager=bool(args.enforce_eager),
     )
     tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path, trust_remote_code=True)
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:

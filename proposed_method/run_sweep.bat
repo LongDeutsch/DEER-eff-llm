@@ -18,6 +18,10 @@ rem    o 4  batch_size                      so cau dua vao GPU cung luc
 rem
 rem  Them job: copy 1 dong call :job, doi 4 o. Xoa job: them rem o dau dong.
 rem  Ten model phai dung thu muc tren dia (1.5B, khong phai Qwen-1).
+rem
+rem  ENFORCE_EAGER (truyen xuong m0/m1/.../M_Deer/M_Deer_af):
+rem    0 = bat CUDA Graphs (nhanh hon); 1 = eager (default goc DEER, on dinh hon).
+rem    Neu khong set, Python default = 1.
 rem ============================================================
 
 cd /d "%~dp0.."
@@ -29,6 +33,7 @@ set "VLLM_HOST_IP=127.0.0.1"
 set "SPLIT=test"
 set "DATASET_DIR=./data"
 set "OUTPUT_PATH=./proposed_method/outputs"
+set "ENFORCE_EAGER=0"
 
 if not exist "%PYTHON%" (
   echo Missing %PYTHON%
@@ -36,18 +41,38 @@ if not exist "%PYTHON%" (
 )
 
 rem ---------- DANH SACH JOB (sua o day) ----------
-call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m0  8  || exit /b 1
-call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k   m1  32  || exit /b 1
-call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m1  32  || exit /b 1
-call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k   m2  32  || exit /b 1
-call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m2  32  || exit /b 1
-call :job Qwen3-0.6B  gsm8k   m2  32  || exit /b 1
-call :job Qwen3-0.6B  math    m2  32  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m0  8  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k   m1  32  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m1  32  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k   m2  32  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m2  32  || exit /b 1
+@REM call :job Qwen3-0.6B  gsm8k   m2  32  || exit /b 1
+@REM call :job Qwen3-0.6B  math    m2  32  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k   m3  64  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  math    m3  32  || exit /b 1
+@REM call :job Qwen3-0.6B  gsm8k   m3  64  || exit /b 1
+@REM call :job Qwen3-0.6B  math    m3  32  || exit /b 1
+@REM call :job Qwen3-0.6B  gsm8k  M_Deer     64  || exit /b 1
+@REM call :job Qwen3-0.6B  math  M_Deer  32  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k  M_Deer  64  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  math  M_Deer  32  || exit /b 1
+@REM call :job Qwen3-0.6B  gsm8k  M_Deer_af  48  || exit /b 1
+@REM call :job Qwen3-0.6B  math  M_Deer_af  24  || exit /b 1
+@REM call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k  M_Deer_af  48  || exit /b 1
+call :job DeepSeek-R1-Distill-Qwen-1.5B  math  m5  32  || exit /b 1
+call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k  m5  64  || exit /b 1
+call :job Qwen3-0.6B  math  m5  32  || exit /b 1
+call :job Qwen3-0.6B  gsm8k  m5  64  || exit /b 1
+
 
 rem Mau them job (bo rem khi can):
-rem call :job Qwen3-0.6B  gsm8k  m0     32  || exit /b 1
-rem call :job Qwen3-0.6B  math   m1     32  || exit /b 1
-rem call :job Qwen3-1.7B  gsm8k  m0_af  16  || exit /b 1
+rem call :job Qwen3-0.6B  gsm8k  m0         32  || exit /b 1
+rem call :job Qwen3-0.6B  math   m1         32  || exit /b 1
+rem call :job Qwen3-1.7B  gsm8k  m0_af      16  || exit /b 1
+rem call :job Qwen3-0.6B  gsm8k  M_Deer     64  || exit /b 1
+rem call :job Qwen3-0.6B  gsm8k  M_Deer_af  64  || exit /b 1
+rem call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k  M_Deer     48  || exit /b 1
+rem call :job DeepSeek-R1-Distill-Qwen-1.5B  gsm8k  M_Deer_af  48  || exit /b 1
 
 echo All jobs finished.
 exit /b 0
@@ -63,6 +88,10 @@ if /I "%MODE%"=="m0" (
   set "SCRIPT=proposed_method/run_baseline.py"
 ) else if /I "%MODE%"=="m0_af" (
   set "SCRIPT=proposed_method/run_baseline.py"
+) else if /I "%MODE%"=="M_Deer" (
+  set "SCRIPT=proposed_method/run_deer.py"
+) else if /I "%MODE%"=="M_Deer_af" (
+  set "SCRIPT=proposed_method/run_deer.py"
 ) else (
   set "SCRIPT=proposed_method/run_method.py"
 )
@@ -79,7 +108,7 @@ if not exist "%DATASET_DIR%\%DATASET%\%SPLIT%.jsonl" (
 echo ============================================================
 echo model=%MODEL%  dataset=%DATASET%  mode=%MODE%  batch_size=%BATCH%
 echo ============================================================
-"%PYTHON%" !SCRIPT! --mode %MODE% --model_name_or_path ./%MODEL% --dataset_dir %DATASET_DIR% --output_path %OUTPUT_PATH% --dataset %DATASET% --split %SPLIT% --batch_size %BATCH%
+"%PYTHON%" !SCRIPT! --mode %MODE% --model_name_or_path ./%MODEL% --dataset_dir %DATASET_DIR% --output_path %OUTPUT_PATH% --dataset %DATASET% --split %SPLIT% --batch_size %BATCH% --enforce_eager %ENFORCE_EAGER%
 if errorlevel 1 (
   echo FAILED %MODEL% %DATASET% %MODE%
   exit /b 1

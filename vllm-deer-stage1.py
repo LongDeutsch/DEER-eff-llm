@@ -173,6 +173,7 @@ def parse_args():
     parser.add_argument('--top_p', type=float, default=1.0)
 
     parser.add_argument('--prob_check_max_tokens', type=int, default=20, help="Max tokens for probability check phase")
+    parser.add_argument('--enforce_eager', type=int, default=1, help="1: eager mode (default, stable on Windows); 0: allow CUDA Graphs")
 
     args = parser.parse_args()
     return args
@@ -219,7 +220,7 @@ def main():
             enable_prefix_caching=bool(args.enable_prefix_caching),
             # CUDA graph replay aborts Triton on this Windows GPU once a
             # sequence grows past a few thousand tokens.
-            enforce_eager=True,
+            enforce_eager=bool(args.enforce_eager),
         )
         print("vLLM LLM engine initialized successfully.")
 

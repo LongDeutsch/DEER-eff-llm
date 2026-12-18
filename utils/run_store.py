@@ -30,6 +30,7 @@ OPTIONAL_MATCH_KEYS = (
     "af_reserve_tokens",
     "af_max_tokens",
     "enable_prefix_caching",
+    "mode",
 )
 
 
@@ -69,6 +70,11 @@ def generation_metadata(args, script):
     for key in OPTIONAL_MATCH_KEYS:
         if hasattr(args, key):
             meta[key] = getattr(args, key)
+    mode = meta.get("mode") or os.environ.get("DEER_RUN_MODE", "").strip()
+    if mode:
+        meta["mode"] = mode
+        meta.setdefault("split", "test")
+        meta.setdefault("seed", 42)
     return meta
 
 
@@ -123,7 +129,12 @@ def open_run(output_root, metadata):
             print(f"Resuming {results_path} ({len(done)} questions already saved)")
             return dirpath, results_path, done
 
-    run_dir = os.path.join(output_root, metadata["model"], metadata["dataset"], _run_id(metadata))
+    rid = _run_id(metadata)
+    if metadata.get("mode"):
+        metadata["run_id"] = rid
+        run_dir = os.path.join(output_root, metadata["model"], metadata["dataset"], metadata["mode"], rid)
+    else:
+        run_dir = os.path.join(output_root, metadata["model"], metadata["dataset"], rid)
     os.makedirs(run_dir, exist_ok=True)
     with open(os.path.join(run_dir, "metadata.json"), "w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=2)

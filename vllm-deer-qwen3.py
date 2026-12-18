@@ -167,6 +167,7 @@ def parse_args():
     
     # Hardcoded 20
     parser.add_argument('--prob_check_max_tokens', type=int, default=20, help="Max tokens for probability check phase") # Max tokens for answer inducing
+    parser.add_argument('--enforce_eager', type=int, default=1, help="1: eager mode (default, stable on Windows); 0: allow CUDA Graphs")
     
     args = parser.parse_args()
     return args
@@ -193,7 +194,7 @@ def main():
             max_model_len=args.max_len + 8000,
             gpu_memory_utilization=args.gpu_memory_utilization,
             trust_remote_code=True,
-            enforce_eager=True,
+            enforce_eager=bool(args.enforce_eager),
         )
         print("vLLM LLM engine initialized successfully.")
 

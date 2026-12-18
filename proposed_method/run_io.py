@@ -20,6 +20,7 @@ MODES = (
     "m2",
     "m3",
     "m4",
+    "m5",
     "m1_m2",
     "m3_m4",
     "full",
@@ -36,6 +37,7 @@ ACTIVE_DETECTORS = {
     "m2": {"m2"},
     "m3": {"m3"},
     "m4": {"m4"},
+    "m5": {"m5"},
     "m1_m2": {"m1", "m2"},
     "m3_m4": {"m3", "m4"},
     "full": {"m1", "m2", "m3", "m4"},
@@ -69,6 +71,23 @@ MATCH_KEYS = (
     "m1_action",
     "m1_nudge_str",
     "oscillation_hits_stop",
+)
+
+M3_MATCH_KEYS = (
+    "repetition_hits_stop",
+    "m3_min_think_tokens",
+)
+
+TECD_MATCH_KEYS = (
+    "tecd_alpha",
+    "tecd_gamma",
+    "tecd_delta_min",
+    "tecd_t_min",
+    "tecd_w_max",
+    "tecd_m_stag",
+    "tecd_tau_vol",
+    "tecd_b_max",
+    "tecd_atp_cues",
 )
 
 
@@ -114,11 +133,15 @@ def load_questions(dataset_dir, dataset, split):
 
 
 def needs_probe(mode: str) -> bool:
-    return bool(ACTIVE_DETECTORS.get(mode, set()) & {"m3", "m4"})
+    return bool(ACTIVE_DETECTORS.get(mode, set()) & {"m3", "m4", "m5"})
 
 
 def needs_logprobs(mode: str) -> bool:
-    return "m4" in ACTIVE_DETECTORS.get(mode, set())
+    return bool(ACTIVE_DETECTORS.get(mode, set()) & {"m4", "m5"})
+
+
+def needs_think_logprobs(mode: str) -> bool:
+    return "m5" in ACTIVE_DETECTORS.get(mode, set())
 
 
 def uses_crc(mode: str) -> bool:
@@ -126,7 +149,15 @@ def uses_crc(mode: str) -> bool:
 
 
 def _match_view(meta):
-    return {k: meta.get(k) for k in MATCH_KEYS}
+    view = {k: meta.get(k) for k in MATCH_KEYS}
+    active = ACTIVE_DETECTORS.get(meta.get("mode"), set())
+    if "m3" in active:
+        for k in M3_MATCH_KEYS:
+            view[k] = meta.get(k)
+    if "m5" in active:
+        for k in TECD_MATCH_KEYS:
+            view[k] = meta.get(k)
+    return view
 
 
 def run_id(meta):
@@ -161,10 +192,21 @@ def default_detector_params():
         "m1_nudge_str": "\nStop circular thinking. Think differently.\n",
         "oscillation_weight": 0.8,
         "oscillation_hits_stop": 2,
+        "repetition_hits_stop": 3,
+        "m3_min_think_tokens": 512,
         "conf_geo_weight": 0.7,
         "conf_min_weight": 0.3,
         "drift_scale": 0.5,
         "w_ref_floor": 300,
+        "tecd_alpha": 0.30,
+        "tecd_gamma": 1.0,
+        "tecd_delta_min": 0.01,
+        "tecd_t_min": 512,
+        "tecd_w_max": 512.0,
+        "tecd_m_stag": 3,
+        "tecd_tau_vol": 0.08,
+        "tecd_b_max": None,
+        "tecd_atp_cues": "Wait,Alternatively",
     }
 
 
@@ -173,7 +215,7 @@ def build_metadata(args, script):
     model = model_name(args.model_name_or_path)
     chunking = {
         "strategy": "none" if mode in ("m0", "m0_af") else "hybrid_wait_plus_block",
-        "cue": "Wait",
+        "cue": getattr(args, "tecd_atp_cues", "Wait,Alternatively") if mode == "m5" else "Wait",
         "max_judge_steps": getattr(args, "max_judge_steps", 10),
         "block_tokens": getattr(args, "block_tokens", 512),
     }
@@ -198,6 +240,17 @@ def build_metadata(args, script):
                 args, "m1_nudge_str", "\nStop circular thinking. Think differently.\n"
             ),
             "oscillation_hits_stop": getattr(args, "oscillation_hits_stop", 2),
+            "repetition_hits_stop": getattr(args, "repetition_hits_stop", 3),
+            "m3_min_think_tokens": getattr(args, "m3_min_think_tokens", 512),
+            "tecd_alpha": getattr(args, "tecd_alpha", 0.30),
+            "tecd_gamma": getattr(args, "tecd_gamma", 1.0),
+            "tecd_delta_min": getattr(args, "tecd_delta_min", 0.01),
+            "tecd_t_min": getattr(args, "tecd_t_min", 512),
+            "tecd_w_max": getattr(args, "tecd_w_max", 512.0),
+            "tecd_m_stag": getattr(args, "tecd_m_stag", 3),
+            "tecd_tau_vol": getattr(args, "tecd_tau_vol", 0.08),
+            "tecd_b_max": getattr(args, "tecd_b_max", None),
+            "tecd_atp_cues": getattr(args, "tecd_atp_cues", "Wait,Alternatively"),
             "active": sorted(ACTIVE_DETECTORS.get(mode, set())),
         }
     )
@@ -240,6 +293,17 @@ def build_metadata(args, script):
         "m1_action": detectors["m1_action"],
         "m1_nudge_str": detectors["m1_nudge_str"],
         "oscillation_hits_stop": detectors["oscillation_hits_stop"],
+        "repetition_hits_stop": detectors["repetition_hits_stop"],
+        "m3_min_think_tokens": detectors["m3_min_think_tokens"],
+        "tecd_alpha": detectors["tecd_alpha"],
+        "tecd_gamma": detectors["tecd_gamma"],
+        "tecd_delta_min": detectors["tecd_delta_min"],
+        "tecd_t_min": detectors["tecd_t_min"],
+        "tecd_w_max": detectors["tecd_w_max"],
+        "tecd_m_stag": detectors["tecd_m_stag"],
+        "tecd_tau_vol": detectors["tecd_tau_vol"],
+        "tecd_b_max": detectors["tecd_b_max"],
+        "tecd_atp_cues": detectors["tecd_atp_cues"],
         "chunking": chunking,
         "generation": generation,
         "detector_params": detectors,
@@ -295,7 +359,9 @@ def publish_metadata(full):
     }
     extra = {}
     if mode not in ("m0", "m0_af"):
-        keep += ["think_ratio", "max_judge_steps", "block_tokens", "w_ref"]
+        keep += ["think_ratio", "max_judge_steps", "block_tokens"]
+        if "m5" not in active:
+            keep.append("w_ref")
         gen["think_ratio"] = generation.get("think_ratio")
         chunking = full.get("chunking") or {}
         extra["chunking"] = {
@@ -308,10 +374,10 @@ def publish_metadata(full):
             keep += ["ngram_n", "ngram_overlap_thr", "loop_cycles_stop", "m1_action"]
             if full.get("m1_action") == "nudge_then_af":
                 keep.append("m1_nudge_str")
-        if active & {"m3", "m4"}:
+        if active & {"m3", "m4", "m5"}:
             gen["prob_check_max_tokens"] = generation.get("prob_check_max_tokens")
         if "m3" in active:
-            keep.append("oscillation_hits_stop")
+            keep += ["oscillation_hits_stop", "repetition_hits_stop", "m3_min_think_tokens"]
         if "m4" in active:
             keep += ["lambda_plus", "lambda_low"]
             calibration = full.get("calibration") or {}
@@ -322,6 +388,8 @@ def publish_metadata(full):
                 "w_ref": calibration.get("w_ref"),
                 "beta": calibration.get("beta"),
             }
+        if "m5" in active:
+            keep += list(TECD_MATCH_KEYS)
     if gen.get("af"):
         gen["af_reserve_tokens"] = generation.get("af_reserve_tokens")
         gen["af_max_tokens"] = generation.get("af_max_tokens")

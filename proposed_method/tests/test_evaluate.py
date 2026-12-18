@@ -68,6 +68,19 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(mcnemar_p(0, 0), 1.0)
         self.assertLess(mcnemar_p(10, 0), 0.05)
 
+    def test_pair_counts_tecd_early_stops(self):
+        m0 = g(0, True, 50, pred="1")
+        m0["flags"]["tecd_churning_exit"] = 1
+        m1 = g(1, True, 60, pred="2")
+        m1["flags"]["tecd_loop_collapse_exit"] = 1
+        base = [
+            g(0, True, 200, pred="1"),
+            g(1, False, 500, pred="9"),
+        ]
+        vs = pair_compare([m0, m1], base)
+        self.assertEqual(vs["early_stop_n"], 2)
+        self.assertAlmostEqual(vs["trigger_precision"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
