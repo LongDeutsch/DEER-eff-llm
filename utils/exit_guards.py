@@ -3,6 +3,14 @@
 from typing import Tuple
 
 
+def close_open_think(text: str) -> str:
+    """Close an unfinished ``<think>`` span so Answer Forcing can emit a final answer."""
+    text = text or ""
+    if "</think>" in text:
+        return text
+    return text.rstrip() + "\n</think>\n\n"
+
+
 def has_complete_boxed(text: str) -> bool:
     """Return True if ``text`` contains at least one balanced, non-empty ``\\boxed{...}``."""
     if not text:

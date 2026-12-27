@@ -18,9 +18,25 @@ from utils.parser import extract_answer
 NGRAM_N = 15
 NGRAM_OVERLAP_THR = 0.60
 OSCILLATION_WEIGHT = 0.8
+REPETITION_WEIGHT = 0.8
 CONF_GEO_WEIGHT = 0.7
 CONF_MIN_WEIGHT = 0.3
 DRIFT_SCALE = 0.5
+DEFAULT_M3_OSC_NUDGE_STR = (
+    "\nThe trial answer is oscillating between {a} and {b}. "
+    "Choose one and continue reasoning from that choice.\n"
+)
+DEFAULT_M3_REP_CONFIRM_STR = (
+    "\nThe trial answer {a} has repeated. Confirm whether this final answer is correct. "
+    "If it is not sure, revise the reasoning and the answer.\n"
+)
+# Extra agreeing probes after a confirmation when the lock just followed a
+# different answer, or the probe geomean is below the confidence floor.
+DEFAULT_M3_REP_EXTEND = 2
+# Geomean probe probability below this counts as a weak lock. 0 disables the gate.
+DEFAULT_M3_REP_CONF_MIN = 0.5
+# Oscillation keeps thinking after the first nudge; stop only after this many hits.
+DEFAULT_M3_OSC_HARD_STOP = 4
 
 # M5: Token-Effort vs. Confidence Divergence (TECD) defaults
 TECD_ALPHA = 0.30
@@ -30,6 +46,13 @@ TECD_T_MIN = 512
 TECD_W_MAX = 512.0
 TECD_M_STAG = 3
 TECD_TAU_VOL = 0.08
+
+# PACE: Progress-Aware Commit Exit
+PACE_CONF_LOW = 0.50
+PACE_CONF_HIGH = 0.95
+PACE_T_MIN = 512
+PACE_W_MAX = 512.0
+PACE_DELTA_C = 0.01
 
 _NUM_PATTERN = r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _INT_RE = re.compile(r"(?<![\w.\\])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?!\.\d)(?!,\d{3})")
@@ -338,13 +361,18 @@ def normalize_trial_answer(trial_text: str, dataset: str = "") -> str:
 def compute_trial_stagnation(
     norm_ans: str,
     answer_history: Sequence[str],
-    weight: float = OSCILLATION_WEIGHT,
+    oscillation_weight: float = OSCILLATION_WEIGHT,
+    repetition_weight: float = REPETITION_WEIGHT,
 ) -> Tuple[float, str]:
     """M3: classify current trial answer as ``'oscillation'``, ``'repetition'``, or ``'none'``.
 
     - ``'oscillation'`` (ping-pong): ``norm_ans != prev`` and ``norm_ans`` appeared earlier.
     - ``'repetition'``: ``norm_ans == prev`` (consecutive repeat of the previous trial answer).
     - ``'none'``: empty answer, empty history, or a genuinely new answer.
+
+    Oscillation and repetition use independent stall weights. Legacy callers that
+    historically passed a single shared weight should call
+    ``compute_oscillation_weight`` or pass the same value to both arguments.
     """
     if not norm_ans:
         return 0.0, "none"
@@ -352,9 +380,9 @@ def compute_trial_stagnation(
     if not hist:
         return 0.0, "none"
     if norm_ans == hist[-1]:
-        return weight, "repetition"
+        return float(repetition_weight), "repetition"
     if norm_ans in hist[:-1]:
-        return weight, "oscillation"
+        return float(oscillation_weight), "oscillation"
     return 0.0, "none"
 
 
@@ -363,9 +391,139 @@ def compute_oscillation_weight(
     answer_history: Sequence[str],
     weight: float = OSCILLATION_WEIGHT,
 ) -> Tuple[float, bool]:
-    """M3 compatibility wrapper returning ``(w3, is_stagnant)``."""
-    w, kind = compute_trial_stagnation(norm_ans, answer_history, weight=weight)
+    """M3 compatibility wrapper returning ``(w3, is_stagnant)``.
+
+    Uses the same ``weight`` for both oscillation and repetition so older call
+    sites that only knew a shared stall weight keep their previous behavior.
+    """
+    w, kind = compute_trial_stagnation(
+        norm_ans,
+        answer_history,
+        oscillation_weight=weight,
+        repetition_weight=weight,
+    )
     return w, (kind != "none")
+
+
+def format_m3_osc_nudge(
+    current: str,
+    previous: str,
+    template: str = DEFAULT_M3_OSC_NUDGE_STR,
+) -> str:
+    """Build the oscillation nudge string from the two ping-pong trial answers."""
+    a = (current or "").strip() or "?"
+    b = (previous or "").strip() or "?"
+    try:
+        text = template.format(a=a, b=b)
+    except (KeyError, IndexError, ValueError):
+        text = (
+            f"The trial answer is oscillating between {a} and {b}. "
+            "Choose one and continue reasoning from that choice."
+        )
+    if not text.startswith("\n"):
+        text = "\n" + text
+    if not text.endswith("\n"):
+        text = text + "\n"
+    return text
+
+
+def format_m3_rep_confirm(
+    answer: str,
+    template: str = DEFAULT_M3_REP_CONFIRM_STR,
+) -> str:
+    """Build the one-shot confirmation nudge for a repeated trial answer."""
+    a = (answer or "").strip() or "?"
+    try:
+        text = template.format(a=a)
+    except (KeyError, IndexError, ValueError):
+        text = (
+            f"The trial answer {a} has repeated. Confirm whether this final answer is correct. "
+            "If it is not sure, revise the reasoning and the answer."
+        )
+    if not text.startswith("\n"):
+        text = "\n" + text
+    if not text.endswith("\n"):
+        text = text + "\n"
+    return text
+
+
+def repetition_lock_followed_switch(
+    answer_history: Sequence[str],
+    locked: str,
+) -> bool:
+    """True when the current repeated answer was preceded by a different answer.
+
+    ``answer_history`` includes the latest trial. A lock that never changed is
+    not treated as a recent switch.
+    """
+    locked = (locked or "").strip()
+    if not locked:
+        return False
+    hist = [a for a in answer_history if a]
+    if not hist or hist[-1] != locked:
+        return False
+    i = len(hist) - 1
+    while i >= 0 and hist[i] == locked:
+        i -= 1
+    return i >= 0
+
+
+def probe_confidence_is_weak(prob: Optional[float], conf_min: float) -> bool:
+    """True when a dumped probe geomean is available and below ``conf_min``.
+
+    ``conf_min <= 0`` disables the gate. Missing probabilities do not count as weak.
+    """
+    if conf_min is None or float(conf_min) <= 0:
+        return False
+    if prob is None:
+        return False
+    try:
+        return float(prob) < float(conf_min)
+    except (TypeError, ValueError):
+        return False
+
+
+def decide_m3_osc_action(
+    *,
+    thinking_tokens: int,
+    min_think_tokens: int,
+    oscillation_hits: int,
+    repetition_hits: int,
+    oscillation_hits_stop: int,
+    repetition_hits_stop: int,
+    last_kind: str,
+    nudges: int,
+    rep_confirms: int = 0,
+    suspicious_lock: bool = False,
+    rep_extend: int = DEFAULT_M3_REP_EXTEND,
+    osc_hard_stop: int = DEFAULT_M3_OSC_HARD_STOP,
+) -> Optional[str]:
+    """Decide the next controller action for ``m3_osc_action``.
+
+    Repetition does not commit on the first threshold hit: one confirmation
+    nudge runs first. A lock that just followed a different answer, or a weak
+    probe, waits ``rep_extend`` extra agreeing hits before ``repetition_exit``.
+    Oscillation nudges once, then keeps thinking until ``osc_hard_stop``.
+    ``oscillation_hits_stop`` is unused here so legacy m3 can keep its own
+    threshold. Progress never stops on budget alone.
+    """
+    del oscillation_hits_stop
+    if thinking_tokens < min_think_tokens:
+        return None
+    if last_kind == "repetition" and repetition_hits >= repetition_hits_stop:
+        if int(rep_confirms or 0) <= 0:
+            return "repetition_confirm"
+        need = int(repetition_hits_stop)
+        if suspicious_lock:
+            need += max(0, int(rep_extend or 0))
+        if repetition_hits >= need:
+            return "repetition_exit"
+        return None
+    if oscillation_hits >= int(osc_hard_stop):
+        return "oscillation_exit"
+    if last_kind == "oscillation" and nudges == 0:
+        return "oscillation_nudge"
+    return None
 
 
 def _token_probs_from_logprobs(logprobs_list) -> list[float]:
@@ -421,11 +579,103 @@ def combine_weights(weights: dict[str, float], active: Iterable[str]) -> float:
     return max(vals) if vals else 0.0
 
 
+def leaky_accum(prev: float, w: float, delta_t: float, lam: float) -> float:
+    """CUSUM budget: stalled chunks add ``(1-lam)*dt``, useful chunks drain ``lam*dt``."""
+    return max(0.0, float(prev) + (float(w) - float(lam)) * float(delta_t))
+
+
 # ---------------------------------------------------------------------------
 # M5: Token-Effort vs. Confidence Divergence (TECD)
 # ---------------------------------------------------------------------------
 
 _LOG_PROB_FLOOR = math.log(1e-12)
+
+
+def _logprob_from_entry(entry, token_id: Optional[int] = None) -> Optional[float]:
+    """Parse one vLLM logprobs step into a finite log-probability."""
+    if entry is None:
+        return None
+    try:
+        if isinstance(entry, dict):
+            if not entry:
+                return None
+            obj = entry.get(token_id) if token_id is not None else None
+            if obj is None:
+                obj = next(iter(entry.values()))
+            logp = float(obj.logprob) if hasattr(obj, "logprob") else float(obj)
+        elif hasattr(entry, "logprob"):
+            logp = float(entry.logprob)
+        else:
+            logp = float(entry)
+    except (TypeError, ValueError, AttributeError, IndexError, StopIteration):
+        return None
+    if not math.isfinite(logp):
+        return None
+    return max(min(logp, 0.0), _LOG_PROB_FLOOR)
+
+
+def extract_token_prob_entries(
+    token_ids: Optional[Sequence[int]],
+    logprobs_list=None,
+    tokenizer=None,
+) -> list[dict]:
+    """Build per-generated-token records with ``token_id``, ``token``, ``logprob``, ``prob``.
+
+    Missing logprob steps still emit the token with ``logprob``/``prob`` set to ``None``.
+    """
+    ids = list(token_ids or [])
+    logs = list(logprobs_list or [])
+    out: list[dict] = []
+    for i, tid in enumerate(ids):
+        tid_i = int(tid)
+        logp = _logprob_from_entry(logs[i] if i < len(logs) else None, tid_i)
+        token_str = None
+        if tokenizer is not None:
+            try:
+                token_str = tokenizer.convert_ids_to_tokens(tid_i)
+                if isinstance(token_str, (list, tuple)):
+                    token_str = token_str[0] if token_str else None
+            except Exception:
+                try:
+                    token_str = tokenizer.decode([tid_i], skip_special_tokens=False)
+                except Exception:
+                    token_str = None
+        out.append(
+            {
+                "pos": i,
+                "token_id": tid_i,
+                "token": token_str,
+                "logprob": logp,
+                "prob": (math.exp(logp) if logp is not None else None),
+            }
+        )
+    return out
+
+
+def summarize_token_prob_entries(tokens: Sequence[dict]) -> dict:
+    """Aggregate per-token logprob/prob into trial-level ``logprob`` (sum) and ``prob`` (geomean)."""
+    logps = [float(t["logprob"]) for t in tokens if t.get("logprob") is not None]
+    n = len(tokens)
+    if not logps:
+        return {
+            "n_tokens": n,
+            "n_with_logprob": 0,
+            "logprob": None,
+            "logprob_mean": None,
+            "prob": None,
+            "prob_mean": None,
+        }
+    logprob_sum = float(sum(logps))
+    logprob_mean = logprob_sum / len(logps)
+    probs = [float(t["prob"]) for t in tokens if t.get("prob") is not None]
+    return {
+        "n_tokens": n,
+        "n_with_logprob": len(logps),
+        "logprob": logprob_sum,
+        "logprob_mean": logprob_mean,
+        "prob": math.exp(logprob_mean),
+        "prob_mean": (sum(probs) / len(probs)) if probs else None,
+    }
 
 
 def _extract_logprobs(
@@ -444,27 +694,13 @@ def _extract_logprobs(
     for i, entry in enumerate(logprobs_list):
         if skip_first and i == 0:
             continue
-        if entry is None:
+        tid = None
+        if token_ids is not None and i < len(token_ids):
+            tid = int(token_ids[i])
+        logp = _logprob_from_entry(entry, tid)
+        if logp is None:
             continue
-        try:
-            if isinstance(entry, dict):
-                if not entry:
-                    continue
-                obj = None
-                if token_ids is not None and i < len(token_ids):
-                    obj = entry.get(token_ids[i])
-                if obj is None:
-                    obj = next(iter(entry.values()))
-                logp = float(obj.logprob) if hasattr(obj, "logprob") else float(obj)
-            elif hasattr(entry, "logprob"):
-                logp = float(entry.logprob)
-            else:
-                logp = float(entry)
-        except (TypeError, ValueError, AttributeError, IndexError, StopIteration):
-            continue
-        if not math.isfinite(logp):
-            continue
-        vals.append(max(min(logp, 0.0), _LOG_PROB_FLOOR))
+        vals.append(logp)
     return vals
 
 
@@ -607,4 +843,149 @@ def decide_tecd_exit(
         return "tecd_loop_collapse_exit"
     if b_max is not None and t_k >= b_max:
         return "tecd_budget_cap"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# PACE: Progress-Aware Commit Exit
+# ---------------------------------------------------------------------------
+
+def compute_probe_geomean(
+    logprobs_list=None,
+    logprobs: Optional[Iterable[float]] = None,
+    token_ids: Optional[Sequence[int]] = None,
+    skip_first: bool = True,
+) -> float:
+    """Geometric mean of probe token probabilities. Empty probe → 0."""
+    if logprobs is not None:
+        raw = list(logprobs)
+        if skip_first and raw:
+            raw = raw[1:]
+        lp_vals = [
+            max(min(float(lp), 0.0), _LOG_PROB_FLOOR)
+            for lp in raw
+            if math.isfinite(float(lp))
+        ]
+    else:
+        lp_vals = _extract_logprobs(logprobs_list, token_ids=token_ids, skip_first=skip_first)
+    if not lp_vals:
+        return 0.0
+    return math.exp(sum(lp_vals) / len(lp_vals))
+
+
+def pace_progressed(
+    *,
+    answer_changed: bool,
+    conf_increased: bool,
+    new_content: bool,
+) -> bool:
+    """π: last chunk moved the answer, raised confidence, or added content."""
+    return bool(answer_changed or conf_increased or new_content)
+
+
+def update_pace_budget(
+    w_prev: float,
+    delta_t: float,
+    progressed: bool,
+) -> float:
+    """Add stalled chunk tokens to W. Progress leaves W unchanged."""
+    if progressed:
+        return float(w_prev)
+    return float(w_prev) + max(0.0, float(delta_t))
+
+
+def decide_pace_exit(
+    *,
+    thinking_tokens: int,
+    t_min: int,
+    w_k: float,
+    w_max: float,
+    kind: str,
+    c_k: float,
+    c_prev: Optional[float],
+    conf_low: float = PACE_CONF_LOW,
+    conf_high: float = PACE_CONF_HIGH,
+    delta_c: float = PACE_DELTA_C,
+) -> Optional[str]:
+    """PACE stop decision after a probe.
+
+    Order: commit on stable high-confidence answer; stall-cap when thinking is
+    long, budget is full, and confidence did not rise; otherwise continue
+    (including oscillation and low confidence before the stall cap).
+    """
+    if int(thinking_tokens) < int(t_min):
+        return None
+    c_now = float(c_k)
+    conf_rose = c_prev is not None and (c_now - float(c_prev)) > float(delta_c)
+    if kind == "repetition" and c_now >= float(conf_high):
+        return "pace_commit_exit"
+    if float(w_k) >= float(w_max) and not conf_rose:
+        return "pace_stall_exit"
+    if kind == "oscillation" or c_now < float(conf_low):
+        return None
+    return None
+
+
+def pace_opt_progressed(
+    *,
+    first_probe: bool,
+    new_answer: bool,
+    conf_new_peak: bool,
+) -> bool:
+    """π for m_pace_opt: a never-seen trial answer, or a new confidence peak."""
+    if first_probe:
+        return True
+    return bool(new_answer or conf_new_peak)
+
+
+def pace_opt_confirmed(
+    *,
+    kind: str,
+    answer: str,
+    confirm_answer: Optional[str],
+) -> tuple[bool, Optional[str]]:
+    """First consecutive repeat starts confirmation. The next same answer confirms.
+
+    Returns ``(confirmed, next_confirm_answer)``. A changed or empty answer
+    clears the pending confirmation.
+    """
+    if kind != "repetition" or not answer:
+        return False, None
+    if confirm_answer == answer:
+        return True, answer
+    return False, answer
+
+
+def decide_pace_opt_exit(
+    *,
+    progressed: bool,
+    kind: str,
+    confirmed: bool,
+    c_k: float,
+    c_peak: Optional[float],
+    c_first: Optional[float],
+    w_k: float,
+    w_max: float,
+) -> Optional[str]:
+    """m_pace_opt stop decision after a probe.
+
+    The first consecutive repeat only starts confirmation, so it cannot
+    commit or stall yet. A confirmed repeat commits when this probe reaches
+    the trace peak and that peak is higher than the first probe. A new peak
+    on a stable confirmed answer is ripe enough to stop. Stall only after
+    the answer is unconfirmed or confidence has left the peak, and the idle
+    budget is full.
+    """
+    if kind == "repetition" and not confirmed:
+        return None
+    at_peak = c_peak is not None and float(c_k) >= float(c_peak)
+    rose_above_first = (
+        c_peak is not None and c_first is not None and float(c_peak) > float(c_first)
+    )
+    if confirmed and kind == "repetition" and at_peak and rose_above_first:
+        return "pace_commit_exit"
+    if progressed:
+        return None
+    if float(w_k) >= float(w_max):
+        return "pace_stall_exit"
     return None

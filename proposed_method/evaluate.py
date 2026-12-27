@@ -21,12 +21,16 @@ EXIT_FLAGS = (
     "verbatim_loop_exit",
     "novelty_exit",
     "oscillation_exit",
+    "repetition_exit",
     "high_prob",
     "stagnation_fold",
     "low_fold",
     "tecd_churning_exit",
     "tecd_loop_collapse_exit",
     "tecd_budget_cap",
+    "pace_commit_exit",
+    "pace_stall_exit",
+    "certaindex_exit",
     "too_long",
     "af_triggered",
 )
@@ -179,11 +183,15 @@ def pair_compare(method_g, base_g):
                 "verbatim_loop_exit",
                 "novelty_exit",
                 "oscillation_exit",
+                "repetition_exit",
                 "high_prob",
                 "stagnation_fold",
                 "low_fold",
                 "tecd_churning_exit",
                 "tecd_loop_collapse_exit",
+                "pace_commit_exit",
+                "pace_stall_exit",
+                "certaindex_exit",
             )
         )
         if early_stop:

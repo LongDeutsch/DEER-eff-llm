@@ -25,6 +25,7 @@ def g(index, ok, total, **flags):
             "verbatim_loop_exit": int(flags.get("verbatim_loop_exit", 0)),
             "novelty_exit": 0,
             "oscillation_exit": 0,
+            "repetition_exit": int(flags.get("repetition_exit", 0)),
             "high_prob": 0,
             "stagnation_fold": 0,
             "low_fold": 0,
@@ -79,6 +80,13 @@ class EvaluateTests(unittest.TestCase):
         ]
         vs = pair_compare([m0, m1], base)
         self.assertEqual(vs["early_stop_n"], 2)
+        self.assertAlmostEqual(vs["trigger_precision"], 1.0)
+
+    def test_pair_counts_repetition_exit_as_early_stop(self):
+        method = [g(0, True, 80, repetition_exit=1, pred="1")]
+        base = [g(0, False, 400, pred="9")]
+        vs = pair_compare(method, base)
+        self.assertEqual(vs["early_stop_n"], 1)
         self.assertAlmostEqual(vs["trigger_precision"], 1.0)
 
 

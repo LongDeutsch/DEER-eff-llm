@@ -1,6 +1,7 @@
-"""Vanilla SLM baseline (m0) and Answer-Forcing control (m0_af).
+"""Vanilla SLM baseline (m0), Answer-Forcing control (m0_af), and fixed-token AF.
 
 Matches DEER/eda/check_token_gen/watch_gen.py generation settings, batched.
+fixed_token_af caps generation at max_token_af, then Answer-Forces a final answer.
 """
 
 from __future__ import annotations
@@ -21,11 +22,13 @@ from tqdm import tqdm
 from vllm import LLM, SamplingParams
 
 from utils.exit_guards import (
+    close_open_think,
     close_unbalanced_boxed_tail,
     compute_af_budget,
     has_complete_boxed,
 )
 from proposed_method.run_io import (
+    BASELINE_MODES,
     Checkpoint,
     SYSTEM_PROMPT,
     apply_conformal_file,
@@ -37,7 +40,7 @@ from proposed_method.run_io import (
 
 def parse_args():
     p = argparse.ArgumentParser(description="Vanilla / AF-control baseline.")
-    p.add_argument("--mode", type=str, default="m0", choices=("m0", "m0_af"))
+    p.add_argument("--mode", type=str, default="m0", choices=BASELINE_MODES)
     p.add_argument("--model_name_or_path", type=str, default="./Qwen3-1.7B")
     p.add_argument("--dataset_dir", type=str, default="./data")
     p.add_argument("--dataset", type=str, default="gsm8k")
@@ -55,9 +58,15 @@ def parse_args():
     p.add_argument("--top_p", type=float, default=1.0)
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--output_path", type=str, default="./proposed_method/outputs")
-    p.add_argument("--af", type=int, default=None, help="Override AF; default on for m0_af only")
+    p.add_argument("--af", type=int, default=None, help="Override AF; default on for m0_af and fixed_token_af")
     p.add_argument("--af_reserve_tokens", type=int, default=64)
     p.add_argument("--af_max_tokens", type=int, default=32)
+    p.add_argument(
+        "--max_token_af",
+        type=int,
+        default=1024,
+        help="fixed_token_af: cap generation tokens, then Answer-Force if the cap is hit",
+    )
     p.add_argument("--think_ratio", type=float, default=1.0)
     p.add_argument("--max_judge_steps", type=int, default=0)
     p.add_argument("--block_tokens", type=int, default=0)
@@ -77,13 +86,27 @@ def n_tokens(tokenizer, text):
     return len(tokenizer.encode(text, add_special_tokens=False))
 
 
+def should_force_answer(mode, text, finish_reason, af_enabled):
+    """Whether this row should run Answer Forcing after the first generation pass."""
+    if af_enabled != 1:
+        return False
+    if mode == "fixed_token_af" and finish_reason == "length":
+        return True
+    return not has_complete_boxed(text)
+
+
 def main():
     args = parse_args()
     if args.af is None:
-        args.af = 1 if args.mode == "m0_af" else 0
+        args.af = 1 if args.mode in ("m0_af", "fixed_token_af") else 0
+    if args.mode == "fixed_token_af" and args.max_token_af <= 0:
+        raise SystemExit("--max_token_af must be > 0")
     if args.model_context_len is None:
         args.model_context_len = args.max_len + 2048
     apply_conformal_file(args)
+    gen_max_tokens = args.max_len
+    if args.mode == "fixed_token_af":
+        gen_max_tokens = min(args.max_len, args.max_token_af)
 
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
     questions, dataset_path = load_questions(args.dataset_dir, args.dataset, args.split)
@@ -134,7 +157,7 @@ def main():
         sampling = SamplingParams(
             temperature=args.temperature,
             top_p=args.top_p,
-            max_tokens=args.max_len,
+            max_tokens=gen_max_tokens,
             stop=[tokenizer.eos_token] if tokenizer.eos_token else None,
         )
         outputs = llm.generate(prompts, sampling, use_tqdm=False)
@@ -149,8 +172,12 @@ def main():
             too_long = 1 if finish == "length" else 0
             af_triggered = 0
             answer_text = text
-            if args.af == 1 and not has_complete_boxed(text):
-                af_prompt = prompts[j] + text + af_suffix
+            if should_force_answer(args.mode, text, finish, args.af):
+                af_text = text
+                if args.mode == "fixed_token_af":
+                    af_text = close_open_think(text)
+                    answer_text = af_text
+                af_prompt = prompts[j] + af_text + af_suffix
                 af_len = n_tokens(tokenizer, af_prompt)
                 budget = compute_af_budget(
                     total_max_len=args.max_len,
@@ -163,9 +190,9 @@ def main():
                     af_prompts.append(af_prompt)
                     af_info.append(i)
                     af_triggered = 1
-            think, ans = (text, "")
-            if "</think>" in text:
-                think, ans = text.rsplit("</think>", 1)
+            think, ans = (answer_text, "")
+            if "</think>" in answer_text:
+                think, ans = answer_text.rsplit("</think>", 1)
             records[i] = {
                 "index": i,
                 "question": questions[i]["problem"],
@@ -183,10 +210,11 @@ def main():
                 "verbatim_loop_exit": 0,
                 "novelty_exit": 0,
                 "oscillation_exit": 0,
+                "repetition_exit": 0,
                 "stagnation_fold": 0,
                 "probe_tokens": 0,
                 "thinking_tokens": n_tokens(tokenizer, think),
-                "answer_tokens": n_tokens(tokenizer, ans if "</think>" in text else text),
+                "answer_tokens": n_tokens(tokenizer, ans if "</think>" in answer_text else answer_text),
                 "total_tokens": len(gen_ids),
                 "W_k": 0.0,
                 "W_k_components": {"m1": 0.0, "m2": 0.0, "m3": 0.0, "m4": 0.0},

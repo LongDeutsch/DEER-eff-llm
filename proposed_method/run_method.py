@@ -25,6 +25,13 @@ from utils.exit_guards import (
 )
 from proposed_method.calibration import decide_corridor_exit
 from proposed_method.detectors import (
+    DEFAULT_M3_OSC_HARD_STOP,
+    DEFAULT_M3_OSC_NUDGE_STR,
+    DEFAULT_M3_REP_CONF_MIN,
+    DEFAULT_M3_REP_CONFIRM_STR,
+    DEFAULT_M3_REP_EXTEND,
+    OSCILLATION_WEIGHT,
+    REPETITION_WEIGHT,
     TECD_ALPHA,
     TECD_DELTA_MIN,
     TECD_GAMMA,
@@ -32,7 +39,13 @@ from proposed_method.detectors import (
     TECD_T_MIN,
     TECD_TAU_VOL,
     TECD_W_MAX,
+    PACE_CONF_HIGH,
+    PACE_CONF_LOW,
+    PACE_DELTA_C,
+    PACE_T_MIN,
+    PACE_W_MAX,
     combine_weights,
+    leaky_accum,
     compute_bottom_penalized_confidence,
     compute_drift_weight,
     compute_novelty_weight,
@@ -40,17 +53,34 @@ from proposed_method.detectors import (
     compute_tecd_information_value,
     compute_think_volatility,
     compute_verbatim_loop_weight,
+    compute_probe_geomean,
+    decide_m3_osc_action,
+    decide_pace_exit,
+    decide_pace_opt_exit,
     decide_tecd_exit,
+    extract_token_prob_entries,
+    format_m3_osc_nudge,
+    format_m3_rep_confirm,
+    probe_confidence_is_weak,
+    repetition_lock_followed_switch,
     normalize_trial_answer,
+    pace_opt_confirmed,
+    pace_opt_progressed,
+    pace_progressed,
+    summarize_token_prob_entries,
+    update_pace_budget,
     update_tecd_divergence,
 )
 from proposed_method.run_io import (
     ACTIVE_DETECTORS,
+    BASELINE_MODES,
     Checkpoint,
     MODES,
     SYSTEM_PROMPT,
+    TOKEN_PROBS_MODES,
     apply_conformal_file,
     build_metadata,
+    dumps_token_probs,
     load_questions,
     needs_logprobs,
     needs_probe,
@@ -62,7 +92,7 @@ from proposed_method.run_io import (
 
 def parse_args():
     p = argparse.ArgumentParser(description="Standalone stagnation-controlled generation.")
-    p.add_argument("--mode", type=str, required=True, choices=[m for m in MODES if m not in ("m0", "m0_af")])
+    p.add_argument("--mode", type=str, required=True, choices=[m for m in MODES if m not in BASELINE_MODES])
     p.add_argument("--model_name_or_path", type=str, default="./Qwen3-1.7B")
     p.add_argument("--dataset_dir", type=str, default="./data")
     p.add_argument("--dataset", type=str, default="gsm8k")
@@ -105,10 +135,24 @@ def parse_args():
     p.add_argument("--oscillation_hits_stop", type=int, default=2)
     p.add_argument("--repetition_hits_stop", type=int, default=3)
     p.add_argument("--m3_min_think_tokens", type=int, default=512)
+    p.add_argument("--oscillation_weight", type=float, default=OSCILLATION_WEIGHT)
+    p.add_argument("--repetition_weight", type=float, default=REPETITION_WEIGHT)
+    p.add_argument("--m3_osc_nudge_str", type=str, default=DEFAULT_M3_OSC_NUDGE_STR)
+    p.add_argument("--m3_rep_confirm_str", type=str, default=DEFAULT_M3_REP_CONFIRM_STR)
+    p.add_argument("--m3_rep_extend", type=int, default=DEFAULT_M3_REP_EXTEND)
+    p.add_argument("--m3_rep_conf_min", type=float, default=DEFAULT_M3_REP_CONF_MIN)
+    p.add_argument("--m3_osc_hard_stop", type=int, default=DEFAULT_M3_OSC_HARD_STOP)
+    p.add_argument(
+        "--dump_token_probs",
+        type=int,
+        default=None,
+        help="Write token_probs.jsonl with per-token logprob/prob (default 1 for m3/m3_osc_action).",
+    )
     p.add_argument("--conformal_config", type=str, default="")
     p.add_argument("--lambda_plus", type=float, default=None)
     p.add_argument("--lambda_low", type=float, default=None)
     p.add_argument("--w_ref", type=float, default=None)
+    p.add_argument("--leaky_lambda", type=float, default=0.20)
     p.add_argument("--beta", type=float, default=None)
     p.add_argument("--tecd_alpha", type=float, default=TECD_ALPHA)
     p.add_argument("--tecd_gamma", type=float, default=TECD_GAMMA)
@@ -119,6 +163,11 @@ def parse_args():
     p.add_argument("--tecd_tau_vol", type=float, default=TECD_TAU_VOL)
     p.add_argument("--tecd_b_max", type=int, default=None)
     p.add_argument("--tecd_atp_cues", type=str, default="Wait,Alternatively")
+    p.add_argument("--pace_conf_low", type=float, default=PACE_CONF_LOW)
+    p.add_argument("--pace_conf_high", type=float, default=PACE_CONF_HIGH)
+    p.add_argument("--pace_t_min", type=int, default=PACE_T_MIN)
+    p.add_argument("--pace_w_max", type=float, default=PACE_W_MAX)
+    p.add_argument("--pace_delta_c", type=float, default=PACE_DELTA_C)
     p.add_argument("--record_traces", type=int, default=0)
     return p.parse_args()
 
@@ -140,10 +189,13 @@ def empty_flags():
         "verbatim_loop_exit": 0,
         "novelty_exit": 0,
         "oscillation_exit": 0,
+        "repetition_exit": 0,
         "stagnation_fold": 0,
         "tecd_churning_exit": 0,
         "tecd_loop_collapse_exit": 0,
         "tecd_budget_cap": 0,
+        "pace_commit_exit": 0,
+        "pace_stall_exit": 0,
     }
 
 
@@ -152,12 +204,15 @@ def apply_exit_flag(state, reason):
         "verbatim_loop_exit": "verbatim_loop_exit",
         "novelty_exit": "novelty_exit",
         "oscillation_exit": "oscillation_exit",
+        "repetition_exit": "repetition_exit",
         "high_prob": "high_prob",
         "stagnation_fold": "stagnation_fold",
         "low_fold": "stagnation_fold",
         "tecd_churning_exit": "tecd_churning_exit",
         "tecd_loop_collapse_exit": "tecd_loop_collapse_exit",
         "tecd_budget_cap": "tecd_budget_cap",
+        "pace_commit_exit": "pace_commit_exit",
+        "pace_stall_exit": "pace_stall_exit",
         "too_long": "too_long",
         "regular_end": "regular_end",
     }
@@ -192,6 +247,11 @@ def build_output_dict(state, response_text, record_traces):
         "index": state["question_index"],
     }
     out.update({k: state[k] for k in empty_flags()})
+    if state.get("trial_answer_probs") is not None:
+        out["trial_answer_probs"] = list(state["trial_answer_probs"])
+    if state.get("mode") == "m3_osc_action":
+        out["m3_osc_nudges"] = state.get("m3_osc_nudges", 0)
+        out["m3_rep_confirms"] = state.get("m3_rep_confirms", 0)
     if "m5" in ACTIVE_DETECTORS.get(state.get("mode"), set()):
         out["tecd_T_k"] = state["tecd_T_k"]
         out["tecd_V_k"] = state["tecd_V_k"]
@@ -199,6 +259,14 @@ def build_output_dict(state, response_text, record_traces):
         out["tecd_sigma_trial"] = state["tecd_sigma_trial"]
         out["tecd_sigma_think"] = state["tecd_sigma_think"]
         out["tecd_m_stag"] = state["tecd_m_stag"]
+    if ACTIVE_DETECTORS.get(state.get("mode"), set()) & {"pace", "pace_opt"}:
+        out["pace_c_k"] = state.get("pace_c_k", 0.0)
+        out["pace_kind"] = state.get("pace_kind", "none")
+        out["pace_progressed"] = int(bool(state.get("pace_progressed")))
+    if "pace_opt" in ACTIVE_DETECTORS.get(state.get("mode"), set()):
+        out["pace_c_peak"] = state.get("pace_c_peak")
+        out["pace_c_first"] = state.get("pace_c_first")
+        out["pace_opt_confirmed"] = int(bool(state.get("pace_opt_confirmed")))
     if record_traces:
         out["step_trace"] = list(state["step_trace"])
     return out
@@ -207,7 +275,7 @@ def build_output_dict(state, response_text, record_traces):
 def maybe_stop_after_chunk(args, state, active, w_chunk):
     if "m1" in active and state["consecutive_loop_cycles"] >= args.loop_cycles_stop:
         return "verbatim_loop_exit"
-    if uses_crc(args.mode) or "m3" in active or "m5" in active:
+    if uses_crc(args.mode) or "m3" in active or "m5" in active or "pace" in active or "pace_opt" in active:
         return None
     if state["W_k"] < args.w_ref:
         return None
@@ -219,6 +287,30 @@ def maybe_stop_after_chunk(args, state, active, w_chunk):
 
 
 def maybe_stop_after_probe(args, state, active, w_chunk):
+    if "pace_opt" in active:
+        return decide_pace_opt_exit(
+            progressed=bool(state.get("pace_progressed")),
+            kind=state.get("pace_kind") or "none",
+            confirmed=bool(state.get("pace_opt_confirmed")),
+            c_k=state.get("pace_c_k") or 0.0,
+            c_peak=state.get("pace_c_peak"),
+            c_first=state.get("pace_c_first"),
+            w_k=state["W_k"],
+            w_max=args.pace_w_max,
+        )
+    if "pace" in active:
+        return decide_pace_exit(
+            thinking_tokens=state["thinking_tokens"],
+            t_min=args.pace_t_min,
+            w_k=state["W_k"],
+            w_max=args.pace_w_max,
+            kind=state.get("pace_kind") or "none",
+            c_k=state.get("pace_c_k") or 0.0,
+            c_prev=state.get("pace_c_prev"),
+            conf_low=args.pace_conf_low,
+            conf_high=args.pace_conf_high,
+            delta_c=args.pace_delta_c,
+        )
     if "m5" in active:
         return decide_tecd_exit(
             t_k=state["tecd_T_k"],
@@ -234,6 +326,32 @@ def maybe_stop_after_probe(args, state, active, w_chunk):
         )
     if "m1" in active and state["consecutive_loop_cycles"] >= args.loop_cycles_stop:
         return "verbatim_loop_exit"
+    # m3_osc_action: independent actions; never fall through to W_k stagnation_fold.
+    if args.mode == "m3_osc_action":
+        locked = ""
+        if state.get("trial_answers"):
+            locked = state["trial_answers"][-1]
+        last_prob = None
+        probs = state.get("trial_answer_probs")
+        if probs:
+            last_prob = (probs[-1] or {}).get("prob")
+        suspicious = repetition_lock_followed_switch(
+            state.get("trial_answers") or [], locked
+        ) or probe_confidence_is_weak(last_prob, args.m3_rep_conf_min)
+        return decide_m3_osc_action(
+            thinking_tokens=state["thinking_tokens"],
+            min_think_tokens=args.m3_min_think_tokens,
+            oscillation_hits=state["oscillation_hits"],
+            repetition_hits=state["repetition_hits"],
+            oscillation_hits_stop=args.oscillation_hits_stop,
+            repetition_hits_stop=args.repetition_hits_stop,
+            last_kind=state.get("last_m3_kind") or "none",
+            nudges=state.get("m3_osc_nudges", 0),
+            rep_confirms=state.get("m3_rep_confirms", 0),
+            suspicious_lock=suspicious,
+            rep_extend=args.m3_rep_extend,
+            osc_hard_stop=args.m3_osc_hard_stop,
+        )
     if "m3" in active and state["thinking_tokens"] >= args.m3_min_think_tokens:
         if state["oscillation_hits"] >= args.oscillation_hits_stop:
             return "oscillation_exit"
@@ -266,11 +384,17 @@ def maybe_stop_after_probe(args, state, active, w_chunk):
 
 def main():
     args = parse_args()
+    if args.mode == "m2_leaky_accum" and not 0.0 <= args.leaky_lambda < 1.0:
+        raise SystemExit("--leaky_lambda must be in [0, 1)")
     if args.model_context_len is None:
         args.model_context_len = args.max_len + 8000
     apply_conformal_file(args)
     think_limit_tokens = int(args.max_len * args.think_ratio)
     active = ACTIVE_DETECTORS[args.mode]
+    if args.dump_token_probs is None:
+        args.dump_token_probs = 1 if args.mode in TOKEN_PROBS_MODES else 0
+    dump_tp = dumps_token_probs(args.mode, args.dump_token_probs)
+    args.dump_token_probs = 1 if dump_tp else 0
     if "m5" in active and args.tecd_b_max is None:
         args.tecd_b_max = think_limit_tokens
     if args.record_traces == 1 and str(args.split).lower() == "test":
@@ -285,8 +409,12 @@ def main():
         questions = random.Random(args.seed).sample(questions, args.num_samples)
 
     meta = build_metadata(args, "run_method.py")
-    _run_dir, output_file, done = open_run(args.output_path, meta)
+    run_dir, output_file, done = open_run(args.output_path, meta)
     checkpoint = Checkpoint(output_file, args.batch_size, done)
+    token_probs_path = os.path.join(run_dir, "token_probs.jsonl")
+    token_probs_ckpt = Checkpoint(token_probs_path, args.batch_size, done) if dump_tp else None
+    if dump_tp:
+        print(f"Token probs dump enabled -> {token_probs_path}")
 
     llm = LLM(
         model=args.model_name_or_path,
@@ -363,15 +491,28 @@ def main():
             "W_k_components": (
                 {"m1": 0.0, "m2": 0.0, "m3": 0.0, "m4": 0.0, "m5": 0.0}
                 if "m5" in active
-                else {"m1": 0.0, "m2": 0.0, "m3": 0.0, "m4": 0.0}
+                else (
+                    {"pace": 0.0}
+                    if "pace" in active
+                    else (
+                        {"pace_opt": 0.0}
+                        if "pace_opt" in active
+                        else {"m1": 0.0, "m2": 0.0, "m3": 0.0, "m4": 0.0}
+                    )
+                )
             ),
             "seen_entities": set(),
             "seen_trigrams": set(),
             "trial_answers": [],
+            "trial_answer_probs": [] if dump_tp else None,
             "consecutive_loop_cycles": 0,
             "m1_nudges": 0,
             "oscillation_hits": 0,
             "repetition_hits": 0,
+            "last_m3_kind": "none",
+            "m3_osc_nudges": 0,
+            "m3_osc_nudge_prev": "",
+            "m3_rep_confirms": 0,
             "tecd_T_k": 0,
             "tecd_V_k": 0.0,
             "tecd_V_prev": None,
@@ -382,10 +523,20 @@ def main():
             "tecd_m_stag": 0,
             "tecd_delta_v": None,
             "tecd_eta_k": None,
+            "pace_c_k": 0.0,
+            "pace_c_prev": None,
+            "pace_c_peak": None,
+            "pace_c_first": None,
+            "pace_kind": "none",
+            "pace_progressed": False,
+            "pace_opt_confirm": None,
+            "pace_opt_confirmed": False,
+            "pace_opt_seen": set(),
             "last_chunk_text": "",
             "last_chunk_tokens": 0,
             "last_weights": {"m1": 0.0, "m2": 0.0, "m3": 0.0, "m4": 0.0},
             "step_trace": [],
+            "token_prob_steps": [] if dump_tp else None,
             "error_message": None,
             "question_index": i,
             "split": args.split,
@@ -400,11 +551,73 @@ def main():
     pbar = tqdm(total=len(questions), initial=already_done, desc=f"mode={args.mode}")
     start = time.time()
 
+    def record_token_probs(state, step_type, token_ids, logprobs_list):
+        if not dump_tp or state.get("token_prob_steps") is None:
+            return
+        state["token_prob_steps"].append(
+            {
+                "type": step_type,
+                "thinking_steps": state.get("thinking_steps", 0),
+                "tokens": extract_token_prob_entries(
+                    token_ids,
+                    logprobs_list=logprobs_list,
+                    tokenizer=tokenizer,
+                ),
+            }
+        )
+
+    def annotate_trial_answer_probs(state, trial_text, trial_norm):
+        """Attach trial text/norm and aggregate logprob/prob to the latest probe step."""
+        if not dump_tp:
+            return
+        summary = {
+            "n_tokens": 0,
+            "n_with_logprob": 0,
+            "logprob": None,
+            "logprob_mean": None,
+            "prob": None,
+            "prob_mean": None,
+        }
+        if state.get("token_prob_steps"):
+            for step in reversed(state["token_prob_steps"]):
+                if step.get("type") != "prob_check_gen":
+                    continue
+                tokens = step.get("tokens") or []
+                summary = summarize_token_prob_entries(tokens)
+                step["trial_text"] = trial_text
+                step["trial_norm"] = trial_norm
+                step["trial_logprob"] = summary["logprob"]
+                step["trial_logprob_mean"] = summary["logprob_mean"]
+                step["trial_prob"] = summary["prob"]
+                step["trial_prob_mean"] = summary["prob_mean"]
+                break
+        if state.get("trial_answer_probs") is not None:
+            state["trial_answer_probs"].append(
+                {
+                    "trial_text": trial_text,
+                    "trial_norm": trial_norm,
+                    "logprob": summary["logprob"],
+                    "logprob_mean": summary["logprob_mean"],
+                    "prob": summary["prob"],
+                    "prob_mean": summary["prob_mean"],
+                    "n_tokens": summary["n_tokens"],
+                    "n_with_logprob": summary["n_with_logprob"],
+                }
+            )
+
     def mark_done(q_idx):
         state = questions_state[q_idx]
         record = state.get("output_dict")
         if record:
             checkpoint.add(record)
+        if token_probs_ckpt is not None and state.get("token_prob_steps") is not None:
+            token_probs_ckpt.add(
+                {
+                    "index": state["question_index"],
+                    "mode": args.mode,
+                    "steps": list(state["token_prob_steps"]),
+                }
+            )
         if q_idx in active_indices:
             active_indices.remove(q_idx)
             pbar.update(1)
@@ -441,6 +654,28 @@ def main():
             state["state"] = "needs_thought_chunk"
             return
         go_answer_forcing(state, "verbatim_loop_exit")
+
+    def handle_m3_osc_nudge(state, current_ans: str, previous_ans: str):
+        """One-shot oscillation nudge: keep counters/W_k, continue thinking."""
+        state["m3_osc_nudges"] = int(state.get("m3_osc_nudges") or 0) + 1
+        nudge = format_m3_osc_nudge(current_ans, previous_ans, args.m3_osc_nudge_str)
+        state["generated_thinking_history"] += nudge
+        state["current_full_sequence"] = (
+            state["formatted_prompt"] + state["generated_thinking_history"]
+        )
+        state["thinking_tokens"] = ntok(tokenizer, state["generated_thinking_history"])
+        state["state"] = "needs_thought_chunk"
+
+    def handle_m3_rep_confirm(state, answer: str):
+        """One confirmation before a repetition commit. Does not reset the streak."""
+        state["m3_rep_confirms"] = int(state.get("m3_rep_confirms") or 0) + 1
+        nudge = format_m3_rep_confirm(answer, args.m3_rep_confirm_str)
+        state["generated_thinking_history"] += nudge
+        state["current_full_sequence"] = (
+            state["formatted_prompt"] + state["generated_thinking_history"]
+        )
+        state["thinking_tokens"] = ntok(tokenizer, state["generated_thinking_history"])
+        state["state"] = "needs_thought_chunk"
 
     while active_indices:
         batch_prompts = []
@@ -500,7 +735,7 @@ def main():
                                     else generation_stop_block
                                 ),
                             )
-                            if needs_think_logprobs(args.mode):
+                            if needs_think_logprobs(args.mode) or dump_tp:
                                 think_kwargs["logprobs"] = 1
                             sampling = SamplingParams(**think_kwargs)
                             step_type = "think"
@@ -511,20 +746,19 @@ def main():
                             go_answer(state, "too_long")
                         else:
                             prompt_for_batch = state["current_full_sequence"]
-                            if state["thinking_steps"] < args.max_judge_steps:
-                                sampling = SamplingParams(
-                                    max_tokens=min(args.block_tokens, max_new),
-                                    temperature=args.temperature,
-                                    top_p=args.top_p,
-                                    stop=generation_stop_wait,
-                                )
-                            else:
-                                sampling = SamplingParams(
-                                    max_tokens=min(args.block_tokens, max_new),
-                                    temperature=args.temperature,
-                                    top_p=args.top_p,
-                                    stop=generation_stop_block,
-                                )
+                            think_kwargs = dict(
+                                max_tokens=min(args.block_tokens, max_new),
+                                temperature=args.temperature,
+                                top_p=args.top_p,
+                                stop=(
+                                    generation_stop_wait
+                                    if state["thinking_steps"] < args.max_judge_steps
+                                    else generation_stop_block
+                                ),
+                            )
+                            if dump_tp:
+                                think_kwargs["logprobs"] = 1
+                            sampling = SamplingParams(**think_kwargs)
                             step_type = "think"
 
                 elif state["state"] == "needs_prob_check":
@@ -534,7 +768,7 @@ def main():
                         temperature=0.0,
                         stop=pred_prob_stop_tokens,
                     )
-                    if needs_logprobs(args.mode):
+                    if needs_logprobs(args.mode) or dump_tp:
                         probe_kwargs["logprobs"] = 1
                     sampling = SamplingParams(**probe_kwargs)
                     prompt_for_batch = prompt_for_prob
@@ -565,12 +799,15 @@ def main():
                         state["state"] = "answer_forcing"
                     else:
                         prompt_for_batch = final_prompt
-                        sampling = SamplingParams(
+                        ans_kwargs = dict(
                             max_tokens=max_new_ans,
                             temperature=args.temperature,
                             stop=answer_stop_tokens,
                             top_p=args.top_p,
                         )
+                        if dump_tp:
+                            ans_kwargs["logprobs"] = 1
+                        sampling = SamplingParams(**ans_kwargs)
                         step_type = "answer"
 
                 if state["state"] == "answer_forcing":
@@ -598,11 +835,14 @@ def main():
                         continue
                     state["af_triggered"] = 1
                     prompt_for_batch = af_prompt
-                    sampling = SamplingParams(
+                    af_kwargs = dict(
                         max_tokens=af_budget,
                         temperature=0.0,
                         stop=af_stop_tokens,
                     )
+                    if dump_tp:
+                        af_kwargs["logprobs"] = 1
+                    sampling = SamplingParams(**af_kwargs)
                     step_type = "answer_exit"
 
                 if prompt_for_batch is None:
@@ -650,6 +890,7 @@ def main():
                 generated_text = completion.text
                 generated_ids = completion.token_ids or []
                 last_token_id = generated_ids[-1] if generated_ids else None
+                record_token_probs(state, step_type, generated_ids, completion.logprobs)
 
                 if step_type == "think":
                     history_before = state["generated_thinking_history"]
@@ -714,10 +955,16 @@ def main():
                     )
                     if not needs_probe(args.mode) or skip_m3_only_probe:
                         w = combine_weights(weights, active)
-                        state["W_k"] += w * delta_t
-                        for key in ("m1", "m2"):
-                            if key in active:
-                                state["W_k_components"][key] += weights[key] * delta_t
+                        if args.mode == "m2_leaky_accum":
+                            state["W_k"] = leaky_accum(state["W_k"], w, delta_t, args.leaky_lambda)
+                            state["W_k_components"]["m2"] = leaky_accum(
+                                state["W_k_components"]["m2"], weights["m2"], delta_t, args.leaky_lambda
+                            )
+                        else:
+                            state["W_k"] += w * delta_t
+                            for key in ("m1", "m2"):
+                                if key in active:
+                                    state["W_k_components"][key] += weights[key] * delta_t
                         if args.record_traces:
                             state["step_trace"].append(
                                 {
@@ -755,6 +1002,7 @@ def main():
                     state["probe_tokens"] += len(generated_ids)
                     trial = generated_text
                     norm = normalize_trial_answer(trial, args.dataset)
+                    annotate_trial_answer_probs(state, trial_text=trial, trial_norm=norm)
                     delta_t = state["last_chunk_tokens"]
                     if "m5" in active:
                         if norm:
@@ -831,10 +1079,181 @@ def main():
                             state["state"] = "needs_thought_chunk"
                         state["tecd_V_prev"] = state["tecd_V_k"]
                         state["tecd_sigma_think_prev"] = state["tecd_sigma_think"]
+                    elif "pace_opt" in active:
+                        prev_trial = state["trial_answers"][-1] if state["trial_answers"] else ""
+                        kind = "none"
+                        if norm and prev_trial:
+                            _w3, kind = compute_trial_stagnation(norm, state["trial_answers"])
+                        c_k = compute_probe_geomean(
+                            logprobs_list=completion.logprobs,
+                            token_ids=generated_ids,
+                            skip_first=True,
+                        )
+                        first_probe = state.get("pace_c_first") is None
+                        peak_before = state.get("pace_c_peak")
+                        seen = state.setdefault("pace_opt_seen", set())
+                        new_answer = bool(norm) and norm not in seen
+                        conf_new_peak = (
+                            (not first_probe)
+                            and peak_before is not None
+                            and float(c_k) > float(peak_before)
+                        )
+                        progressed = pace_opt_progressed(
+                            first_probe=first_probe,
+                            new_answer=new_answer,
+                            conf_new_peak=conf_new_peak,
+                        )
+                        confirmed, next_confirm = pace_opt_confirmed(
+                            kind=kind,
+                            answer=norm,
+                            confirm_answer=state.get("pace_opt_confirm"),
+                        )
+                        w_prev = state["W_k"]
+                        state["W_k"] = update_pace_budget(w_prev, delta_t, progressed)
+                        state["W_k_components"]["pace_opt"] = state["W_k"]
+                        if first_probe:
+                            state["pace_c_first"] = c_k
+                            state["pace_c_peak"] = c_k
+                        else:
+                            state["pace_c_peak"] = max(float(peak_before), float(c_k))
+                        if norm:
+                            seen.add(norm)
+                        state["pace_c_k"] = c_k
+                        state["pace_kind"] = kind
+                        state["pace_progressed"] = progressed
+                        state["pace_opt_confirm"] = next_confirm
+                        state["pace_opt_confirmed"] = confirmed
+                        state["pred_prob"] = c_k
+                        if kind == "oscillation":
+                            state["oscillation_hits"] += 1
+                        elif kind == "repetition":
+                            state["repetition_hits"] += 1
+                        if norm:
+                            state["trial_answers"].append(norm)
+                        if args.record_traces:
+                            state["step_trace"].append(
+                                {
+                                    "step": state["thinking_steps"],
+                                    "thinking_tokens": state["thinking_tokens"],
+                                    "delta_t": delta_t,
+                                    "W_k": state["W_k"],
+                                    "c_k": c_k,
+                                    "c_peak": state.get("pace_c_peak"),
+                                    "c_first": state.get("pace_c_first"),
+                                    "pace_kind": kind,
+                                    "progressed": progressed,
+                                    "confirmed": confirmed,
+                                    "trial_text": trial,
+                                    "trial_norm": norm,
+                                }
+                            )
+                        think_len = ntok(tokenizer, state["generated_thinking_history"])
+                        reason = maybe_stop_after_probe(args, state, active, state["last_weights"])
+                        if reason:
+                            go_answer(state, reason)
+                        elif think_len >= think_limit_tokens - 50:
+                            state["too_long"] = 1
+                            go_answer(state, "too_long")
+                        else:
+                            cue = state.get("last_stop_cue")
+                            if (
+                                cue
+                                and state["thinking_steps"] < args.max_judge_steps
+                                and not any(
+                                    state["current_full_sequence"].strip().endswith(s)
+                                    for s in continue_strs
+                                )
+                            ):
+                                state["current_full_sequence"] += cue
+                                state["generated_thinking_history"] += cue
+                            state["state"] = "needs_thought_chunk"
+                    elif "pace" in active:
+                        prev_trial = state["trial_answers"][-1] if state["trial_answers"] else ""
+                        kind = "none"
+                        if norm and prev_trial:
+                            _w3, kind = compute_trial_stagnation(norm, state["trial_answers"])
+                        c_k = compute_probe_geomean(
+                            logprobs_list=completion.logprobs,
+                            token_ids=generated_ids,
+                            skip_first=True,
+                        )
+                        c_prev = state.get("pace_c_prev")
+                        answer_changed = bool(norm) and (not prev_trial or norm != prev_trial)
+                        conf_increased = c_prev is not None and (c_k - float(c_prev)) > args.pace_delta_c
+                        new_content = float(state.get("last_nu") or 0.0) > 0.0
+                        progressed = pace_progressed(
+                            answer_changed=answer_changed,
+                            conf_increased=conf_increased,
+                            new_content=new_content,
+                        )
+                        # First probe has no history: treat as progress so W starts at 0.
+                        if c_prev is None and not prev_trial:
+                            progressed = True
+                        w_prev = state["W_k"]
+                        state["W_k"] = update_pace_budget(w_prev, delta_t, progressed)
+                        state["W_k_components"]["pace"] = state["W_k"]
+                        state["pace_c_k"] = c_k
+                        state["pace_kind"] = kind
+                        state["pace_progressed"] = progressed
+                        state["pred_prob"] = c_k
+                        if kind == "oscillation":
+                            state["oscillation_hits"] += 1
+                        elif kind == "repetition":
+                            state["repetition_hits"] += 1
+                        if norm:
+                            state["trial_answers"].append(norm)
+                        if args.record_traces:
+                            state["step_trace"].append(
+                                {
+                                    "step": state["thinking_steps"],
+                                    "thinking_tokens": state["thinking_tokens"],
+                                    "delta_t": delta_t,
+                                    "W_k": state["W_k"],
+                                    "c_k": c_k,
+                                    "pace_kind": kind,
+                                    "progressed": progressed,
+                                    "nu": state.get("last_nu"),
+                                    "trial_text": trial,
+                                    "trial_norm": norm,
+                                }
+                            )
+                        think_len = ntok(tokenizer, state["generated_thinking_history"])
+                        reason = maybe_stop_after_probe(args, state, active, state["last_weights"])
+                        if reason:
+                            go_answer(state, reason)
+                        elif think_len >= think_limit_tokens - 50:
+                            state["too_long"] = 1
+                            go_answer(state, "too_long")
+                        else:
+                            cue = state.get("last_stop_cue")
+                            if (
+                                cue
+                                and state["thinking_steps"] < args.max_judge_steps
+                                and not any(
+                                    state["current_full_sequence"].strip().endswith(s)
+                                    for s in continue_strs
+                                )
+                            ):
+                                state["current_full_sequence"] += cue
+                                state["generated_thinking_history"] += cue
+                            state["state"] = "needs_thought_chunk"
+                        state["pace_c_prev"] = c_k
                     else:
                         w3, oscillating, repeating = 0.0, False, False
+                        m3_kind = "none"
+                        prev_trial = ""
+                        if state["trial_answers"]:
+                            prev_trial = state["trial_answers"][-1]
                         if "m3" in active and state["thinking_tokens"] >= args.m3_min_think_tokens:
-                            w3, m3_kind = compute_trial_stagnation(norm, state["trial_answers"])
+                            if args.mode == "m3_osc_action":
+                                w3, m3_kind = compute_trial_stagnation(
+                                    norm,
+                                    state["trial_answers"],
+                                    oscillation_weight=args.oscillation_weight,
+                                    repetition_weight=args.repetition_weight,
+                                )
+                            else:
+                                w3, m3_kind = compute_trial_stagnation(norm, state["trial_answers"])
                             if m3_kind == "oscillation":
                                 oscillating = True
                                 state["oscillation_hits"] += 1
@@ -844,6 +1263,13 @@ def main():
                                 state["repetition_hits"] += 1
                             elif norm:
                                 state["repetition_hits"] = 0
+                            if args.mode == "m3_osc_action" and m3_kind != "repetition":
+                                state["m3_rep_confirms"] = 0
+                            state["last_m3_kind"] = m3_kind
+                            if m3_kind == "oscillation":
+                                state["m3_osc_nudge_prev"] = prev_trial
+                        else:
+                            state["last_m3_kind"] = "none"
                         if norm:
                             state["trial_answers"].append(norm)
 
@@ -880,6 +1306,7 @@ def main():
                                     "c_k": c_k,
                                     "oscillating": oscillating,
                                     "repeating": repeating,
+                                    "m3_kind": m3_kind,
                                 }
                             )
 
@@ -891,6 +1318,14 @@ def main():
                             reason = maybe_stop_after_probe(args, state, active, weights)
                             if reason == "verbatim_loop_exit":
                                 handle_m1_trigger(state)
+                            elif reason == "oscillation_nudge":
+                                handle_m3_osc_nudge(
+                                    state,
+                                    current_ans=norm,
+                                    previous_ans=state.get("m3_osc_nudge_prev") or prev_trial,
+                                )
+                            elif reason == "repetition_confirm":
+                                handle_m3_rep_confirm(state, answer=norm)
                             elif reason:
                                 go_answer(state, reason)
                             else:
@@ -937,6 +1372,9 @@ def main():
 
     pbar.close()
     checkpoint.flush()
+    if token_probs_ckpt is not None:
+        token_probs_ckpt.flush()
+        print(f"Token probs written -> {token_probs_path}")
     elapsed = time.time() - start
     print(f"Finished mode={args.mode}: {len(checkpoint.done)} rows in {elapsed:.1f}s -> {output_file}")
 
